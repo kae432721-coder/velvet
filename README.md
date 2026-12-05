@@ -42,6 +42,29 @@ pip install -r requirements.txt
 ```
 Double-click `Start-Velvet.bat` to start the server (in a minimised window) and open Velvet in an Edge app window. If the server can't start, the window shows why; details are also written to `velvet.log`. Use `Start-Velvet-Phone.bat` instead to allow phones on your Wi-Fi.
 
+## The `velvet` command (Windows)
+
+Set it up once, from the Velvet folder:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\install-velvet-command.ps1
+```
+
+Then, in any new PowerShell or Command Prompt window:
+
+| Command | What it does |
+|---|---|
+| `velvet` | Runs Velvet in this terminal with its live log and opens the app. Ctrl+C stops it. |
+| `velvet phone` | The same, in phone mode (phones on your Wi-Fi log in with your password). |
+| `velvet start` | Runs Velvet in the background instead (minimised window, log in `velvet.log`). |
+| `velvet stop` / `velvet restart` | Stops, or stops and starts again (`velvet restart phone` for phone mode). |
+| `velvet status` | Running? Which mode? How fast are song lookups? Auto-download progress. |
+| `velvet logs` | The end of `velvet.log` (`velvet logs -f` keeps watching). |
+| `velvet update` | Pulls the latest code, updates packages and restarts Velvet if it was running. |
+| `velvet test` | Runs the test suite. |
+
+If your PowerShell profile already has its own `velvet` function, the installer shows it and offers to rename it to `velvet-old` (after backing up the profile). Remove the command again with `... install-velvet-command.ps1 -Uninstall`.
+
 ## Terminal CLI (`vcli`)
 ```bash
 source venv/bin/activate
