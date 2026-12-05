@@ -115,11 +115,13 @@ def resolver(monkeypatch):
 
 
 @pytest.fixture
-def client(net, monkeypatch):
+def client(net, resolver, monkeypatch):
+    # depends on `resolver` so background warm-ups never call the real yt-dlp
     # Fresh caches and call counters for every test
     main._search_cache.clear()
     main._stream_cache.clear()
     main._home_cache.clear()
+    main._warming.clear()
     FakeYTMusic.calls.clear()
     monkeypatch.setattr(main, "HAS_SAAVN", False)
     monkeypatch.setattr(main, "ytm", FakeYTMusic())

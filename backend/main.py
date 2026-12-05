@@ -1,6 +1,7 @@
 ﻿import hashlib
 import asyncio
 import os
+import threading
 import time
 import re
 import sqlite3
@@ -220,7 +221,23 @@ def get_local_file(track_id: str) -> Optional[Path]:
 
 @app.get("/api/health")
 def health():
-    return {"status": "ok", "saavn": HAS_SAAVN, "music_dir": str(MUSIC_DIR)}
+    st = _resolve_stats
+    return {
+        "status": "ok",
+        "saavn": HAS_SAAVN,
+        "music_dir": str(MUSIC_DIR),
+        "stream_lookups": {
+            "done": st["count"],
+            "failed": st["failures"],
+            "avg_ms": round(st["total_ms"] / st["count"]) if st["count"] else None,
+            "last_ms": st["last_ms"],
+            "last_attempts": st["last_attempts"],
+            "last_mode": st["last_mode"],
+            "fast_mode_on": _fast_failures < _FAST_MAX_FAILURES,
+            "cached_urls": len(_stream_cache._d),
+            "warming_now": len(_warming),
+        },
+    }
 
 
 @app.get("/api/search")
@@ -228,6 +245,7 @@ async def search(
     q: str = Query(..., min_length=1),
     source: str = Query("both", pattern="^(both|saavn|ytm)$"),
     limit: int = Query(15, ge=1, le=30),
+    warm: int = Query(3, ge=0, le=5),  # how many top results to get ready for instant play
 ):
     cache_key = (q.strip().lower(), source, limit)
     cached = _search_cache.get(cache_key)
@@ -237,6 +255,8 @@ async def search(
             _search_cache.set(cache_key, cached)
     # "downloaded" can change at any time, so it is never served from the cache
     results = [{**t, "downloaded": get_local_file(t["id"]) is not None} for t in cached]
+    if warm:
+        warm_streams([t["id"] for t in results], limit=warm)
     return {"query": q, "count": len(results), "results": results}
 
 
@@ -300,7 +320,102 @@ async def _run_search(q: str, source: str, limit: int) -> list:
     return saavn_results + ytm_results
 
 
-_preferred_client = None
+# ---------- yt-dlp lookup tuning ----------
+# A lookup is: fetch YouTube's player data -> pick the best audio format -> check the CDN accepts it.
+# "fast" mode skips the watch-page download, client-config requests and DASH/HLS manifests, which
+# Velvet doesn't need for a single audio URL. If fast mode ever fails, the full lookup runs as a
+# fallback, and fast mode switches itself off after repeated failures.
+_YT_CLIENTS = [None, ["mweb"], ["android_vr"]]
+_FAST_MAX_FAILURES = 4
+_PREF_FILE = DB_PATH.parent / "velvet_ytdlp_pref.json"  # remembers the working mode across restarts
+
+
+def _load_preferred_attempt():
+    try:
+        import json
+        d = json.loads(_PREF_FILE.read_text())
+        return (d.get("client"), bool(d.get("fast")))
+    except Exception:
+        return None
+
+
+def _save_preferred_attempt(attempt):
+    try:
+        import json
+        _PREF_FILE.write_text(json.dumps({"client": attempt[0], "fast": attempt[1]}))
+    except Exception:
+        pass
+
+
+_preferred_attempt = _load_preferred_attempt()  # (client, fast) that worked last time; tried first next time
+_fast_failures = 0
+_thread_state = threading.local()  # yt-dlp objects aren't thread-safe, so one set per worker thread
+_resolve_stats = {"count": 0, "failures": 0, "total_ms": 0.0, "last_ms": None, "last_attempts": None, "last_mode": None}
+
+
+def _ydl_options(client, fast: bool) -> dict:
+    opts = {
+        "format": "bestaudio/best",
+        "quiet": True,
+        "no_warnings": True,
+        "socket_timeout": 12,
+        "retries": 2,
+        "noplaylist": True,
+        "skip_download": True,
+    }
+    yt_args = {}
+    if client:
+        yt_args["player_client"] = client
+    if fast:
+        yt_args["player_skip"] = ["webpage", "configs"]
+        yt_args["skip"] = ["dash", "hls", "translated_subs"]
+    if yt_args:
+        opts["extractor_args"] = {"youtube": yt_args}
+    return opts
+
+
+def _ydl(client, fast: bool):
+    """Reuse YoutubeDL objects (per thread) so player/signature work stays cached in memory."""
+    cache = getattr(_thread_state, "ydl", None)
+    if cache is None:
+        cache = _thread_state.ydl = {}
+    key = (tuple(client) if client else None, fast)
+    if key not in cache:
+        cache[key] = yt_dlp.YoutubeDL(_ydl_options(client, fast))
+    return cache[key]
+
+
+def _probe_client() -> httpx.Client:
+    c = getattr(_thread_state, "probe", None)
+    if c is None:
+        c = _thread_state.probe = httpx.Client(follow_redirects=True, timeout=6.0)
+    return c
+
+
+def _resolve_attempt_order() -> list:
+    fast_ok = _fast_failures < _FAST_MAX_FAILURES
+    order = []
+    for client in _YT_CLIENTS:
+        if fast_ok:
+            order.append((client, True))
+        order.append((client, False))
+    if _preferred_attempt in order:
+        order.remove(_preferred_attempt)
+        order.insert(0, _preferred_attempt)
+    return order
+
+
+def _record_resolve(t0: float, attempts: int, client, fast, failed: bool = False):
+    ms = (time.perf_counter() - t0) * 1000
+    st = _resolve_stats
+    st["last_ms"], st["last_attempts"] = round(ms), attempts
+    if failed:
+        st["failures"] += 1
+        return
+    st["count"] += 1
+    st["total_ms"] += ms
+    st["last_mode"] = f"{(client or ['default'])[0]}{' fast' if fast else ' full'}"
+    print(f"[resolve] {ms:.0f} ms via {st['last_mode']} ({attempts} attempt{'s' if attempts > 1 else ''})")
 
 
 async def resolve_stream_url(track_id: str) -> str:
@@ -320,43 +435,36 @@ async def resolve_stream_url(track_id: str) -> str:
         vid = track_id.replace("ytm_", "", 1)
 
         def extract():
-            global _preferred_client
-            clients = [None, ["mweb"], ["android_vr"]]
-            # Try whichever client worked last time first; failed attempts cost several seconds each
-            if _preferred_client in clients:
-                clients.remove(_preferred_client)
-                clients.insert(0, _preferred_client)
+            global _preferred_attempt, _fast_failures
+            t0 = time.perf_counter()
+            attempts = _resolve_attempt_order()
             last_err = None
-            for client in clients:
-                ydl_opts = {
-                    "format": "bestaudio/best",
-                    "quiet": True,
-                    "no_warnings": True,
-                    "socket_timeout": 12,
-                    "retries": 2,
-                }
-                if client:
-                    ydl_opts["extractor_args"] = {"youtube": {"player_client": client}}
+            for n, (client, fast) in enumerate(attempts, 1):
                 try:
-                    with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                        info = ydl.extract_info(f"https://music.youtube.com/watch?v={vid}", download=False)
-                        url = info.get("url") if info else None
-                        if not url:
-                            continue
-                        hdrs = dict(info.get("http_headers") or {"User-Agent": "Mozilla/5.0"})
-                        # Verify the CDN actually allows streaming this URL (not 403)
-                        test_hdrs = {**hdrs, "Range": "bytes=0-1"}
-                        with httpx.Client(follow_redirects=True, timeout=6.0) as probe:
-                            pr = probe.get(url, headers=test_hdrs)
-                            if pr.status_code in (200, 206):
-                                _preferred_client = client
-                                if not hasattr(resolve_stream_url, "headers"):
-                                    resolve_stream_url.headers = {}
-                                resolve_stream_url.headers[url] = hdrs
-                                return url
-                            last_err = f"{client or 'default'} returned HTTP {pr.status_code}"
+                    info = _ydl(client, fast).extract_info(f"https://music.youtube.com/watch?v={vid}", download=False)
+                    url = info.get("url") if info else None
+                    if not url:
+                        raise RuntimeError("no audio URL in response")
+                    hdrs = dict(info.get("http_headers") or {"User-Agent": "Mozilla/5.0"})
+                    # Verify the CDN actually allows streaming this URL (not 403)
+                    pr = _probe_client().get(url, headers={**hdrs, "Range": "bytes=0-1"})
+                    if pr.status_code not in (200, 206):
+                        raise RuntimeError(f"CDN returned HTTP {pr.status_code}")
+                    if _preferred_attempt != (client, fast):
+                        _preferred_attempt = (client, fast)
+                        _save_preferred_attempt(_preferred_attempt)
+                    if fast:
+                        _fast_failures = 0
+                    if not hasattr(resolve_stream_url, "headers"):
+                        resolve_stream_url.headers = {}
+                    resolve_stream_url.headers[url] = hdrs
+                    _record_resolve(t0, n, client, fast)
+                    return url
                 except Exception as e:
-                    last_err = e
+                    last_err = f"{(client or ['default'])[0]}{' fast' if fast else ''}: {e}"
+                    if fast:
+                        _fast_failures += 1
+            _record_resolve(t0, len(attempts), None, None, failed=True)
             raise HTTPException(status_code=502, detail=f"Stream unavailable: {last_err}")
 
         return await asyncio.to_thread(extract)
@@ -399,21 +507,46 @@ async def get_stream_source(track_id: str, force: bool = False):
     return url, headers
 
 
+# Get stream URLs ready for tracks the user is likely to press (top of Home, top search results,
+# hovered cards). At most 2 lookups run at once in the background so playback is never starved.
+_warm_sem = asyncio.Semaphore(2)
+_warming: set = set()
+_WARM_MAX_PENDING = 24
+
+
+def warm_streams(track_ids, limit: int):
+    picked = 0
+    for tid in track_ids:
+        if picked >= limit or len(_warming) >= _WARM_MAX_PENDING:
+            break
+        if not tid or not str(tid).startswith(("ytm_", "saavn_")):
+            continue
+        picked += 1
+        if tid in _warming or _stream_cache.get(tid) or get_local_file(tid):
+            continue
+        _warming.add(tid)
+        task = asyncio.create_task(_warm_one(tid))
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+
+async def _warm_one(tid: str):
+    try:
+        async with _warm_sem:
+            if not _stream_cache.get(tid):
+                await get_stream_source(tid)
+    except Exception as e:
+        print(f"[warm] {tid}: {e}")
+    finally:
+        _warming.discard(tid)
+
+
 @app.post("/api/prefetch/{track_id}")
 async def prefetch_stream(track_id: str):
     """Resolve the next track's stream in the background so skipping to it starts instantly."""
     if get_local_file(track_id) or _stream_cache.get(track_id):
         return {"status": "ready"}
-
-    async def _run():
-        try:
-            await get_stream_source(track_id)
-        except Exception as e:
-            print(f"[prefetch] {track_id}: {e}")
-
-    task = asyncio.create_task(_run())
-    _background_tasks.add(task)
-    task.add_done_callback(_background_tasks.discard)
+    warm_streams([track_id], limit=1)
     return {"status": "queued"}
 
 
@@ -425,11 +558,14 @@ async def stream_track(track_id: str, request: Request):
 
     client = http()
 
+    browser_range = request.headers.get("range")
+
     async def open_upstream(force: bool = False):
         url, base_headers = await get_stream_source(track_id, force=force)
         headers = dict(base_headers)
-        if "range" in request.headers:
-            headers["Range"] = request.headers["range"]
+        # YouTube's CDN answers plain GETs slowly (~2 s to first byte) but byte-range requests
+        # fast (~0.2 s), so always ask for a range, even when the browser didn't.
+        headers["Range"] = browser_range or "bytes=0-"
         return await client.send(client.build_request("GET", url, headers=headers), stream=True)
 
     r = await open_upstream()
@@ -443,9 +579,15 @@ async def stream_track(track_id: str, request: Request):
         "Cache-Control": "no-store",
         "Content-Type": r.headers.get("content-type", "audio/webm"),
     }
-    for h in ("content-length", "content-range"):
-        if h in r.headers:
-            resp_headers[h.title()] = r.headers[h]
+    status = r.status_code
+    if "content-length" in r.headers:
+        resp_headers["Content-Length"] = r.headers["content-length"]
+    if browser_range:
+        if "content-range" in r.headers:
+            resp_headers["Content-Range"] = r.headers["content-range"]
+    elif status == 206:
+        # We added the range ourselves, so answer the browser like a normal full download
+        status = 200
 
     async def iter_stream():
         try:
@@ -454,7 +596,7 @@ async def stream_track(track_id: str, request: Request):
         finally:
             await r.aclose()  # the shared client stays open for the next request
 
-    return StreamingResponse(iter_stream(), status_code=r.status_code, headers=resp_headers)
+    return StreamingResponse(iter_stream(), status_code=status, headers=resp_headers)
 
 
 @app.post("/api/download/{track_id}")
@@ -711,6 +853,13 @@ async def get_home(lang: str = Query("English")):
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         recent = [dict(r) for r in conn.execute("SELECT * FROM history ORDER BY played_at DESC LIMIT 12").fetchall()]
+
+    # Get the tracks people press most often ready in the background:
+    # recently played (replays), the top of the hero mix, and the first cards of each shelf
+    warm_streams([t["id"] for t in recent], limit=3)
+    warm_streams([t["id"] for t in hero_tracks], limit=3)
+    warm_streams([t["id"] for t in shelf1], limit=2)
+    warm_streams([t["id"] for t in shelf2], limit=2)
 
     return {
         "lang": lang,

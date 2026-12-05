@@ -232,6 +232,7 @@ function renderCardRow(container, tracks) {
     `;
     card.addEventListener("click", (e) => { if (!e.target.closest(".card-dl-btn")) playFromList(tracks, idx); });
     makeKeyboardPlayable(card, `${t.title} by ${t.artist}`);
+    attachHoverPrefetch(card, t);
     card.querySelector(".card-next-btn").addEventListener("click", (e) => { e.stopPropagation(); playNext(t); });
     card.querySelector(".card-pl-btn").addEventListener("click", (e) => { e.stopPropagation(); openPlaylistModal(t); });
     card.querySelector(".card-actions-overlay .card-dl-btn:last-child").addEventListener("click", (e) => { e.stopPropagation(); downloadTrack(t, e.currentTarget); });
@@ -257,6 +258,7 @@ function renderTrackList(container, tracks) {
     `;
     row.addEventListener("click", (e) => { if (!e.target.closest(".row-actions")) playFromList(tracks, idx); });
     makeKeyboardPlayable(row, `${t.title} by ${t.artist}`);
+    attachHoverPrefetch(row, t);
     row.querySelector(".next-row-btn").addEventListener("click", (e) => { e.stopPropagation(); playNext(t); });
     row.querySelector(".queue-row-btn").addEventListener("click", (e) => { e.stopPropagation(); addToQueue(t); });
     row.querySelector(".pl-row-btn").addEventListener("click", (e) => { e.stopPropagation(); openPlaylistModal(t); });
@@ -430,18 +432,35 @@ async function playTrack(track) {
   prefetchTimer = setTimeout(prefetchNextTrack, 3000);
 }
 
+// Hovering a track for a moment (or focusing it with the keyboard) gets it ready on the server,
+// so the click usually starts playback straight away.
+const requestedPrefetch = new Set();
+function prefetchTrack(t) {
+  if (!t || !t.id || t.downloaded || String(t.id).startsWith("local_") || requestedPrefetch.has(t.id)) return;
+  requestedPrefetch.add(t.id);
+  fetch(`/api/prefetch/${encodeURIComponent(t.id)}`, { method: "POST" }).catch(() => requestedPrefetch.delete(t.id));
+}
+function attachHoverPrefetch(el, t) {
+  let timer;
+  const start = () => { clearTimeout(timer); timer = setTimeout(() => prefetchTrack(t), 350); };
+  const cancel = () => clearTimeout(timer);
+  el.addEventListener("mouseenter", start);
+  el.addEventListener("mouseleave", cancel);
+  el.addEventListener("focus", start);
+  el.addEventListener("blur", cancel);
+}
+
 let prefetchTimer;
 function prefetchNextTrack() {
   if (state.shuffle || state.repeat === "one") return; // next track isn't predictable
   const next = state.queue[state.currentIndex + 1];
-  if (!next || next.downloaded || String(next.id).startsWith("local_")) return;
-  fetch(`/api/prefetch/${encodeURIComponent(next.id)}`, { method: "POST" }).catch(() => {});
+  prefetchTrack(next);
 }
 
 async function fetchAutoplayNext() {
   if (!state.currentTrack) return;
   try {
-    const res = await fetch(`/api/search?q=${encodeURIComponent(state.currentTrack.artist + " songs")}&source=ytm&limit=10`);
+    const res = await fetch(`/api/search?q=${encodeURIComponent(state.currentTrack.artist + " songs")}&source=ytm&limit=10&warm=0`);
     const data = await res.json();
     const existing = new Set(state.queue.map(t => t.id));
     const fresh = (data.results || []).filter(t => !existing.has(t.id));
@@ -1347,7 +1366,7 @@ async function playFreshPlaylist() {
     if (!seed) { usedMixSeeds.clear(); seed = candidates[0]; }
     usedMixSeeds.add(seed.toLowerCase());
 
-    const res = await fetch(`/api/search?q=${encodeURIComponent(seed + " songs")}&source=ytm&limit=15`);
+    const res = await fetch(`/api/search?q=${encodeURIComponent(seed + " songs")}&source=ytm&limit=15&warm=0`);
     const data = await res.json();
     const fresh = (data.results || []).filter(t => !playedSessionIds.has(t.id));
 
@@ -1377,7 +1396,7 @@ async function loadMadeForYou() {
     if (!artists.length) return;
 
     const queries = await Promise.all(
-      artists.map(a => fetch(`/api/search?q=${encodeURIComponent(a)}&source=ytm&limit=5`).then(r => r.json()).catch(() => ({ results: [] })))
+      artists.map(a => fetch(`/api/search?q=${encodeURIComponent(a)}&source=ytm&limit=5&warm=0`).then(r => r.json()).catch(() => ({ results: [] })))
     );
 
     const seen = new Set();
@@ -1523,7 +1542,7 @@ async function loadMadeForYou() {
       ].filter(Boolean))].slice(0, 3);
       if (!artists.length) return;
       const queries = await Promise.all(
-        artists.map(a => fetch(`/api/search?q=${encodeURIComponent(a)}&source=ytm&limit=4`).then(r => r.json()).catch(() => ({ results: [] })))
+        artists.map(a => fetch(`/api/search?q=${encodeURIComponent(a)}&source=ytm&limit=4&warm=0`).then(r => r.json()).catch(() => ({ results: [] })))
       );
       const seen = new Set();
       const mix = queries.flatMap(q => q.results || []).filter(t => t.id && !seen.has(t.id) && seen.add(t.id)).slice(0, 12);
@@ -1551,6 +1570,7 @@ async function loadMadeForYou() {
           <button class="i-btn" title="Play Next"><i data-lucide="list-start" style="width:14px;height:14px"></i></button>
         `;
         row.addEventListener("click", (e) => { if (!e.target.closest("button")) playFromList(tracks, idx); });
+        attachHoverPrefetch(row, t);
         row.querySelector("button").addEventListener("click", (e) => { e.stopPropagation(); playNext(t); });
         container.appendChild(row);
       });

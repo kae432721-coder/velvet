@@ -11,3 +11,4 @@ dist/
 
 frontend/backup_pre_v6/
 *.lnk
+velvet_ytdlp_pref.json
