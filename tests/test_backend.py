@@ -404,3 +404,106 @@ def test_deleting_a_song_removes_every_entry_for_that_file(client, tmp_path):
     with sqlite3.connect(main.DB_PATH) as conn:
         assert conn.execute("SELECT COUNT(*) FROM downloads").fetchone()[0] == 0
     assert not song.exists()
+
+
+# ---------- recommendations: radio, For You, endless listening ----------
+
+def test_radio_returns_similar_songs_without_the_seed(client):
+    tracks = client.get("/api/radio/ytm_seed").json()["tracks"]
+    assert tracks and all(t["id"] != "ytm_seed" for t in tracks)
+    assert tracks[0]["id"] == "ytm_seedr1" and tracks[0]["thumbnail"].endswith("w544-h544")
+    FakeYTMusic.calls.clear()
+    client.get("/api/radio/ytm_seed")
+    assert FakeYTMusic.calls == [], "radio results are cached"
+
+
+def test_radio_works_for_songs_that_are_not_from_youtube(client):
+    tracks = client.get("/api/radio/saavn_123", params={"title": "Kesariya", "artist": "Arijit Singh"}).json()["tracks"]
+    assert FakeYTMusic.calls[0] == "Kesariya Arijit Singh", "matched on YouTube Music by title and artist"
+    assert tracks and tracks[0]["id"].startswith("ytm_")
+
+
+def _log_play(conn, tid, title, artist, times=1):
+    for _ in range(times):
+        conn.execute("INSERT INTO play_log (track_id, title, artist, thumbnail) VALUES (?, ?, ?, '')", (tid, title, artist))
+
+
+def test_for_you_mixes_radio_from_most_played_and_liked(client):
+    import sqlite3
+    with sqlite3.connect(main.DB_PATH) as conn:
+        _log_play(conn, "ytm_top", "Top Song", "Karan Aujla", times=5)
+        conn.execute("INSERT INTO favorites (id, source, title, artist, thumbnail) VALUES ('ytm_fav', 'ytm', 'Fav', 'Arijit Singh', '')")
+    data = client.get("/api/for-you").json()
+    assert set(data["seeds"]) == {"ytm_top", "ytm_fav"}
+    ids = [t["id"] for t in data["tracks"]]
+    assert ids[:2] == ["ytm_topr1", "ytm_favr1"], "takes turns between the seed songs"
+    assert "ytm_top" not in ids and "ytm_fav" not in ids
+    assert data["subtitle"] == "Based on Karan Aujla and Arijit Singh"
+
+
+def test_for_you_skips_songs_you_just_heard(client):
+    import sqlite3
+    with sqlite3.connect(main.DB_PATH) as conn:
+        _log_play(conn, "ytm_top", "Top Song", "Karan Aujla", times=3)
+        _log_play(conn, "ytm_topr1", "Just heard", "Someone")
+    ids = [t["id"] for t in client.get("/api/for-you").json()["tracks"]]
+    assert "ytm_topr1" not in ids
+
+
+def test_for_you_explains_itself_when_there_is_no_history(client):
+    data = client.get("/api/for-you").json()
+    assert data["tracks"] == [] and "like a few songs" in data["subtitle"]
+
+
+# ---------- automatic downloads of liked songs ----------
+
+def _wait(cond, timeout=3.0):
+    end = time.time() + timeout
+    while time.time() < end and not cond():
+        time.sleep(0.02)
+    return cond()
+
+
+def test_auto_download_catches_up_on_liked_songs(client, monkeypatch):
+    import sqlite3
+    done = []
+    async def fake_download(tid, title, artist, album="", duration=0, thumbnail=""):
+        done.append(tid)
+    monkeypatch.setattr(main, "_download", fake_download)
+    monkeypatch.setattr(main, "AUTO_DL_PAUSE", 0)
+    with sqlite3.connect(main.DB_PATH) as conn:
+        for i in range(3):
+            conn.execute("INSERT INTO favorites (id, source, title, artist, thumbnail) VALUES (?, 'ytm', ?, 'A', '')", (f"ytm_l{i}", f"L{i}"))
+    assert client.get("/api/auto-download").json()["liked_not_downloaded"] == 3
+    st = client.post("/api/auto-download", json={"enabled": True}).json()
+    assert st["enabled"] is True
+    assert _wait(lambda: len(done) == 3), done
+
+
+def test_liking_a_song_downloads_it_when_enabled(client, monkeypatch):
+    done = []
+    async def fake_download(tid, *a, **k):
+        done.append(tid)
+    monkeypatch.setattr(main, "_download", fake_download)
+    monkeypatch.setattr(main, "AUTO_DL_PAUSE", 0)
+    client.post("/api/auto-download", json={"enabled": True})
+    client.post("/api/favorites/toggle", json={"id": "ytm_new", "title": "New", "artist": "A"})
+    assert _wait(lambda: done == ["ytm_new"]), done
+    client.post("/api/auto-download", json={"enabled": False})
+    client.post("/api/favorites/toggle", json={"id": "ytm_new2", "title": "New 2", "artist": "A"})
+    time.sleep(0.2)
+    assert done == ["ytm_new"], "nothing downloads once it's switched off"
+
+
+def test_downloads_embed_cover_art():
+    import inspect
+    src = inspect.getsource(main._download)
+    assert '"writethumbnail": True' in src and "EmbedThumbnail" in src
+
+
+def test_a_single_play_does_not_steer_for_you(client):
+    import sqlite3
+    with sqlite3.connect(main.DB_PATH) as conn:
+        _log_play(conn, "ytm_top", "Top Song", "Karan Aujla", times=3)
+        _log_play(conn, "ytm_once", "Played once", "Someone")
+    assert client.get("/api/for-you").json()["seeds"] == ["ytm_top"]

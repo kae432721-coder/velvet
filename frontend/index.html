@@ -182,6 +182,16 @@
               <button id="copyMusicDirBtn" class="v-btn v-btn-ghost">Copy path</button>
             </div>
           </div>
+          <div class="auto-dl" id="autoDlBox">
+            <label class="switch">
+              <input type="checkbox" id="autoDlToggle" />
+              <span class="switch-track" aria-hidden="true"></span>
+              <span class="switch-text">
+                <span class="switch-title">Download liked songs automatically</span>
+                <span class="switch-help" id="autoDlStatus">Songs you like are saved here in the background, so they start instantly and play offline.</span>
+              </span>
+            </label>
+          </div>
           <p class="dl-scan-label">Already have music on this computer? Enter its folder and scan it to add those songs here.</p>
           <div class="search-bar-wrap" style="margin-bottom:18px;">
             <i data-lucide="folder-search"></i>
@@ -279,7 +289,8 @@
           <div class="stage-meta-btns">
             <button id="favBtn" class="i-btn fav-btn" title="Like"><i data-lucide="heart" style="width:15px;height:15px"></i></button>
             <button id="barDownloadBtn" class="i-btn" title="Download"><i data-lucide="download" style="width:15px;height:15px"></i></button>
-            <button class="i-btn autoplay-btn active" title="Infinite Autoplay"><i data-lucide="infinity" style="width:15px;height:15px"></i></button>
+            <button id="radioBtn" class="i-btn" title="Start radio: similar songs after this one"><i data-lucide="radio" style="width:15px;height:15px"></i></button>
+            <button class="i-btn autoplay-btn active" title="Keep playing similar songs when Up next ends"><i data-lucide="infinity" style="width:15px;height:15px"></i></button>
           </div>
         </div>
 

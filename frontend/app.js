@@ -14,7 +14,7 @@
   activePreset: localStorage.getItem("velvet_preset") || "dynamic",
   shuffle: false,
   repeat: "off", // off | all | one
-  autoplay: true,
+  autoplay: localStorage.getItem("velvet_autoplay") !== "0",
   crossfade: parseInt(localStorage.getItem("velvet_crossfade") || "2", 10),
   userVolume: 1,
 };
@@ -442,6 +442,30 @@ async function playTrack(track) {
   // Once this track is playing, ask the server to get the next one ready so skipping is instant
   clearTimeout(prefetchTimer);
   prefetchTimer = setTimeout(prefetchNextTrack, 3000);
+  maybeExtendQueue();
+}
+
+// Song radio: keep the current song playing and line up similar songs after it
+async function startRadio(track = state.currentTrack) {
+  if (!track) return;
+  const notify = typeof toast === "function" ? toast : () => {};
+  notify(`Finding songs like "${track.title}"…`);
+  const params = new URLSearchParams({ title: track.title || "", artist: track.artist || "", limit: "30" });
+  try {
+    const res = await fetch(`/api/radio/${encodeURIComponent(track.id)}?${params}`);
+    const data = await res.json();
+    if (!res.ok || !data.tracks?.length) throw new Error(data.detail || "No similar songs found");
+    if (state.currentTrack?.id === track.id) {
+      state.queue = [track, ...data.tracks];
+      state.currentIndex = 0;
+      renderQueue();
+    } else {
+      playFromList([track, ...data.tracks], 0);
+    }
+    notify(`Radio: ${data.tracks.length} songs like "${track.title}" are up next`);
+  } catch (err) {
+    notify(`Couldn't start radio: ${err.message}`, { type: "error" });
+  }
 }
 
 // Hovering a track for a moment (or focusing it with the keyboard) gets it ready on the server,
@@ -469,20 +493,34 @@ function prefetchNextTrack() {
   prefetchTrack(next);
 }
 
-async function fetchAutoplayNext() {
-  if (!state.currentTrack) return;
-  try {
-    const res = await fetch(`/api/search?q=${encodeURIComponent(state.currentTrack.artist + " songs")}&source=ytm&limit=10&warm=0`);
-    const data = await res.json();
-    const existing = new Set(state.queue.map(t => t.id));
-    const fresh = (data.results || []).filter(t => !existing.has(t.id));
-    if (fresh.length) {
-      state.queue.push(...fresh.slice(0, 5));
-      state.currentIndex++;
-      renderQueue();
-      playTrack(state.queue[state.currentIndex]);
-    }
-  } catch (e) { console.warn("Autoplay fetch failed:", e); }
+// Endless listening: when the queue is about to run out, add songs similar to the one playing
+// (YouTube Music's own "radio" recommendations). Runs early, so the next song is already there.
+let extendingQueue = null;
+function extendQueue({ quiet = false } = {}) {
+  if (extendingQueue) return extendingQueue;
+  const seed = state.currentTrack;
+  if (!seed) return Promise.resolve(0);
+  const params = new URLSearchParams({ title: seed.title || "", artist: seed.artist || "", limit: "25" });
+  extendingQueue = fetch(`/api/radio/${encodeURIComponent(seed.id)}?${params}`)
+    .then(r => (r.ok ? r.json() : { tracks: [] }))
+    .then(data => {
+      const inQueue = new Set(state.queue.map(t => t.id));
+      const fresh = (data.tracks || []).filter(t => !inQueue.has(t.id) && !playedSessionIds.has(t.id)).slice(0, 10);
+      if (fresh.length) {
+        state.queue.push(...fresh);
+        renderQueue();
+        if (!quiet && typeof toast === "function") toast(`Added ${fresh.length} songs like "${seed.title}" to Up next`);
+      }
+      return fresh.length;
+    })
+    .catch(() => 0)
+    .finally(() => { extendingQueue = null; });
+  return extendingQueue;
+}
+function maybeExtendQueue() {
+  if (!state.autoplay || state.repeat !== "off") return;
+  const remaining = state.queue.length - state.currentIndex - 1;
+  if (remaining <= 2) extendQueue();
 }
 
 function togglePlay() { if (audio.src) audio.paused ? audio.play() : audio.pause(); }
@@ -502,6 +540,12 @@ function nextTrack() {
   } else if (state.repeat === "all") {
     state.currentIndex = 0;
     playTrack(state.queue[0]);
+  } else if (state.autoplay) {
+    // queue finished: keep the music going with similar songs
+    extendQueue().then(added => {
+      if (added && state.currentIndex + 1 < state.queue.length) { state.currentIndex++; playTrack(state.queue[state.currentIndex]); }
+      else if (typeof showPlaylistEndPrompt === "function") showPlaylistEndPrompt();
+    });
   } else { if (typeof showPlaylistEndPrompt === "function") showPlaylistEndPrompt(); }
 }
 function prevTrack() {
@@ -524,7 +568,10 @@ function toggleShuffle() {
 }
 function toggleAutoplay() {
   state.autoplay = !state.autoplay;
+  try { localStorage.setItem("velvet_autoplay", state.autoplay ? "1" : "0"); } catch {}
   document.querySelectorAll(".autoplay-btn").forEach(b => b.classList.toggle("active", state.autoplay));
+  if (typeof toast === "function") toast(state.autoplay ? "Keep playing is on: similar songs follow when Up next runs out" : "Keep playing is off: music stops at the end of Up next");
+  if (state.autoplay) maybeExtendQueue();
 }
 document.querySelectorAll(".repeat-btn").forEach(b => b.addEventListener("click", cycleRepeat));
 document.querySelectorAll(".shuffle-btn").forEach(b => b.addEventListener("click", toggleShuffle));
@@ -1607,25 +1654,14 @@ async function loadMadeForYou() {
     const card = document.getElementById("madeForYouCard");
     if (!card) return;
     try {
-      const [statsRes, favRes] = await Promise.all([fetch("/api/stats"), fetch("/api/favorites")]);
-      const stats = await statsRes.json();
-      const favs = await favRes.json();
-      const artists = [...new Set([
-        ...(stats.top_artists || []).map(a => a.artist),
-        ...(favs.favorites || []).map(f => f.artist)
-      ].filter(Boolean))].slice(0, 3);
-      if (!artists.length) return;
-      const queries = await Promise.all(
-        artists.map(a => fetch(`/api/search?q=${encodeURIComponent(a)}&source=ytm&limit=4&warm=0`).then(r => r.json()).catch(() => ({ results: [] })))
-      );
-      const seen = new Set();
-      const mix = queries.flatMap(q => q.results || []).filter(t => t.id && !seen.has(t.id) && seen.add(t.id)).slice(0, 12);
-      if (!mix.length) return;
-      const art = card.querySelector(".mix-art");
-      if (art && mix[0].thumbnail) art.innerHTML = `<img src="${esc(mix[0].thumbnail)}" alt="" style="width:100%;height:100%;object-fit:cover;" />`;
+      const data = await fetch("/api/for-you?limit=30").then(r => r.json());
+      const mix = data.tracks || [];
       const sub = card.querySelector(".mix-sub");
-      if (sub) sub.textContent = `${artists.join(", ")} · ${mix.length} tracks`;
-      card.onclick = () => playFromList(mix, 0);
+      if (sub) sub.textContent = mix.length ? `${data.subtitle} · ${mix.length} songs` : data.subtitle;
+      const art = card.querySelector(".mix-art");
+      if (art && mix[0]?.thumbnail) art.innerHTML = `<img src="${esc(mix[0].thumbnail)}" alt="" style="width:100%;height:100%;object-fit:cover;" />`;
+      card.onclick = mix.length ? () => playFromList(mix, 0) : null;
+      card.classList.toggle("is-empty", !mix.length);
     } catch {}
   };
 

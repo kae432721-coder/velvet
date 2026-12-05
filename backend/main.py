@@ -785,6 +785,10 @@ async def download_track(
     duration: int = Query(0),
     thumbnail: str = Query(""),
 ):
+    return await _download(track_id, title, artist, album, duration, thumbnail)
+
+
+async def _download(track_id: str, title: str, artist: str, album: str = "", duration: int = 0, thumbnail: str = ""):
     existing = get_local_file(track_id)
     if existing:
         return {"status": "already_downloaded", "id": track_id, "filepath": str(existing)}
@@ -802,9 +806,12 @@ async def download_track(
                 "outtmpl": out_tmpl,
                 "retries": 10,
                 "fragment_retries": 10,
+                "writethumbnail": True,  # cover art goes inside the file, so other music apps show it too
                 "postprocessors": [
                     {"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "0"},
+                    {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"},
                     {"key": "FFmpegMetadata", "add_metadata": True},
+                    {"key": "EmbedThumbnail", "already_have_thumbnail": False},
                 ],
                 "postprocessor_args": {"ffmpeg": ["-movflags", "+faststart"]},
                 "quiet": False,
@@ -837,6 +844,221 @@ async def download_track(
     except Exception as e:
         print(f"[DOWNLOAD ERROR] {track_id}: {e}")
         raise HTTPException(status_code=500, detail=str(e))
+
+
+# =====================================================================
+# Recommendations: YouTube Music's own "radio" (songs similar to a song)
+# =====================================================================
+_radio_cache = TTLCache(ttl=30 * 60, maxsize=200)
+
+
+def _track_from_ytm(item: dict) -> Optional[dict]:
+    vid = item.get("videoId")
+    if not vid:
+        return None
+    thumbs = item.get("thumbnail") or item.get("thumbnails") or []
+    if isinstance(thumbs, dict):
+        thumbs = thumbs.get("thumbnails", [])
+    album = item.get("album")
+    return {
+        "id": f"ytm_{vid}",
+        "raw_id": vid,
+        "source": "ytm",
+        "title": item.get("title", "Unknown"),
+        "artist": join_artists(a.get("name", "") for a in (item.get("artists") or [])),
+        "album": album.get("name", "") if isinstance(album, dict) else "",
+        "duration": item.get("duration_seconds") or 0,
+        "thumbnail": upscale_thumb(thumbs[-1]["url"]) if thumbs else "",
+    }
+
+
+async def _video_id_for(track_id: str, title: str = "", artist: str = "") -> Optional[str]:
+    """Radio needs a YouTube video id. Saavn and local songs are matched by title and artist."""
+    if track_id.startswith("ytm_"):
+        return track_id[4:]
+    if not title:
+        with sqlite3.connect(DB_PATH) as conn:
+            row = (conn.execute("SELECT title, artist FROM downloads WHERE id = ?", (track_id,)).fetchone()
+                   or conn.execute("SELECT title, artist FROM history WHERE id = ?", (track_id,)).fetchone())
+        if row:
+            title, artist = row
+    if not title:
+        return None
+    query = f"{title} {artist}" if artist and artist != "Local File" else title
+    results = await asyncio.to_thread(lambda: _yt().search(query, filter="songs", limit=1))
+    return (results or [{}])[0].get("videoId")
+
+
+async def song_radio(track_id: str, title: str = "", artist: str = "", limit: int = 25) -> list:
+    cached = _radio_cache.get(track_id)
+    if cached is not None:
+        return cached[:limit]
+    vid = await _video_id_for(track_id, title, artist)
+    if not vid:
+        return []
+    data = await asyncio.to_thread(lambda: _yt().get_watch_playlist(videoId=vid, limit=max(limit, 25), radio=True))
+    tracks = [t for t in (_track_from_ytm(i) for i in (data or {}).get("tracks", [])) if t]
+    tracks = [t for t in tracks if t["raw_id"] != vid]  # the radio starts with the song itself
+    if tracks:
+        _radio_cache.set(track_id, tracks)
+    return tracks[:limit]
+
+
+@app.get("/api/radio/{track_id}")
+async def get_radio(track_id: str, title: str = "", artist: str = "", limit: int = Query(25, ge=1, le=50)):
+    try:
+        tracks = await song_radio(track_id, title, artist, limit)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Couldn't get similar songs: {e}")
+    with_flags = [{**t, "downloaded": get_local_file(t["id"]) is not None} for t in tracks]
+    if with_flags:
+        warm_streams([with_flags[0]["id"]], limit=1)  # the first song is the one played next
+    return {"seed": track_id, "tracks": with_flags}
+
+
+_for_you_cache = TTLCache(ttl=20 * 60, maxsize=4)
+
+
+@app.get("/api/for-you")
+async def for_you(limit: int = Query(30, ge=5, le=60)):
+    """A personal mix: radio from the songs you play most and like, minus what you just heard."""
+    with sqlite3.connect(DB_PATH) as conn:
+        top = conn.execute("""
+            SELECT track_id, title, artist, COUNT(*) AS plays FROM play_log
+            WHERE played_at >= datetime('now', '-30 days')
+            GROUP BY track_id HAVING plays >= 2 ORDER BY plays DESC LIMIT 6
+        """).fetchall()
+        liked = conn.execute("SELECT id, title, artist FROM favorites ORDER BY added_at DESC LIMIT 6").fetchall()
+        recent_ids = {r[0] for r in conn.execute(
+            "SELECT track_id FROM play_log ORDER BY played_at DESC LIMIT 60").fetchall()}
+
+    # up to 4 seeds: alternate between most-played and recently liked, one song per artist
+    seeds, seen_artists = [], set()
+    for row in [x for pair in zip(top, liked) for x in pair] + list(top) + list(liked):
+        tid, title, artist = row[0], row[1], row[2]
+        key = (artist or "").split(",")[0].strip().lower()
+        if key in seen_artists or any(s[0] == tid for s in seeds):
+            continue
+        seen_artists.add(key)
+        seeds.append((tid, title, artist))
+        if len(seeds) == 4:
+            break
+    if not seeds:
+        return {"title": "Made for you", "subtitle": "Play or like a few songs and this mix fills itself", "seeds": [], "tracks": []}
+
+    cache_key = tuple(s[0] for s in seeds)
+    mixed = _for_you_cache.get(cache_key)
+    if mixed is None:
+        radios = await asyncio.gather(*(song_radio(tid, title, artist, 20) for tid, title, artist in seeds),
+                                      return_exceptions=True)
+        radios = [r for r in radios if isinstance(r, list)]
+        seed_ids = set(cache_key)
+        mixed = [t for t in _interleave(radios, 80) if t["id"] not in seed_ids]
+        if mixed:
+            _for_you_cache.set(cache_key, mixed)
+    fresh = [t for t in mixed if t["id"] not in recent_ids] or mixed  # prefer songs you haven't just heard
+    tracks = [{**t, "downloaded": get_local_file(t["id"]) is not None} for t in fresh[:limit]]
+    names = [s[2].split(",")[0].strip() for s in seeds if s[2] and s[2] != "Local File"]
+    subtitle = f"Based on {', '.join(names[:-1])} and {names[-1]}" if len(names) > 1 else (
+        f"Based on {names[0]}" if names else "Based on what you play")
+    if tracks:
+        warm_streams([tracks[0]["id"]], limit=1)
+    return {"title": "Made for you", "subtitle": subtitle, "seeds": [s[0] for s in seeds], "tracks": tracks}
+
+
+# =====================================================================
+# Settings stored on the server + automatic downloads of liked songs
+# =====================================================================
+def _get_setting(key: str, default: str = "") -> str:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+    return row[0] if row else default
+
+
+def _set_setting(key: str, value: str):
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT)")
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, value))
+
+
+_auto_dl_queue: list = []         # track dicts waiting to be downloaded
+_auto_dl_state = {"running": False, "current": None, "done": 0, "failed": 0}
+AUTO_DL_PAUSE = 20                # seconds between downloads, to stay gentle with YouTube
+
+
+def _auto_download_enabled() -> bool:
+    return _get_setting("auto_download_likes", "0") == "1"
+
+
+def queue_auto_download(tracks):
+    queued_ids = {t["id"] for t in _auto_dl_queue}
+    for t in tracks:
+        tid = t.get("id", "")
+        if not tid.startswith(("ytm_", "saavn_")) or tid in queued_ids or get_local_file(tid):
+            continue
+        _auto_dl_queue.append(t)
+        queued_ids.add(tid)
+    if _auto_dl_queue and not _auto_dl_state["running"]:
+        task = asyncio.create_task(_auto_download_worker())
+        _background_tasks.add(task)
+        task.add_done_callback(_background_tasks.discard)
+
+
+async def _auto_download_worker():
+    _auto_dl_state["running"] = True
+    try:
+        while _auto_dl_queue and _auto_download_enabled():
+            if time.time() < _bot_block_until:  # YouTube asked us to slow down
+                await asyncio.sleep(60)
+                continue
+            while _foreground_lookups > 0:      # never slow down a song you just clicked
+                await asyncio.sleep(1)
+            t = _auto_dl_queue.pop(0)
+            _auto_dl_state["current"] = t.get("title")
+            try:
+                await _download(t["id"], t.get("title") or "Unknown", t.get("artist") or "Unknown",
+                                t.get("album") or "", int(t.get("duration") or 0), t.get("thumbnail") or "")
+                _auto_dl_state["done"] += 1
+            except Exception as e:
+                _auto_dl_state["failed"] += 1
+                print(f"[auto-download] {t.get('title')}: {e}")
+            _auto_dl_state["current"] = None
+            if _auto_dl_queue:
+                await asyncio.sleep(AUTO_DL_PAUSE)
+    finally:
+        _auto_dl_state["running"] = False
+        _auto_dl_state["current"] = None
+
+
+def _liked_not_downloaded() -> list:
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.row_factory = sqlite3.Row
+        rows = [dict(r) for r in conn.execute("SELECT * FROM favorites ORDER BY added_at DESC").fetchall()]
+    return [r for r in rows if not get_local_file(r["id"])]
+
+
+@app.get("/api/auto-download")
+def auto_download_status():
+    return {
+        "enabled": _auto_download_enabled(),
+        "queued": len(_auto_dl_queue),
+        "current": _auto_dl_state["current"],
+        "done": _auto_dl_state["done"],
+        "failed": _auto_dl_state["failed"],
+        "liked_not_downloaded": len(_liked_not_downloaded()),
+    }
+
+
+@app.post("/api/auto-download")
+async def set_auto_download(payload: dict):
+    enabled = bool(payload.get("enabled"))
+    _set_setting("auto_download_likes", "1" if enabled else "0")
+    if enabled:
+        queue_auto_download(_liked_not_downloaded())   # catch up on songs liked earlier
+    else:
+        _auto_dl_queue.clear()
+    return auto_download_status()
 
 
 @app.get("/api/download-file/{track_id}")
@@ -1181,7 +1403,7 @@ def get_favorites():
 
 
 @app.post("/api/favorites/toggle")
-def toggle_favorite(track: dict):
+async def toggle_favorite(track: dict):  # async: liking can start a background download
     with sqlite3.connect(DB_PATH) as conn:
         exists = conn.execute("SELECT 1 FROM favorites WHERE id = ?", (track["id"],)).fetchone()
         if exists:
@@ -1192,7 +1414,9 @@ def toggle_favorite(track: dict):
                VALUES (?, ?, ?, ?, ?)""",
             (track["id"], track.get("source", "ytm"), track["title"], track["artist"], track.get("thumbnail", "")),
         )
-        return {"favorited": True}
+    if _auto_download_enabled():
+        queue_auto_download([track])
+    return {"favorited": True}
 
 
 @app.get("/api/playlists")

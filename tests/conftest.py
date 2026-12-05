@@ -44,6 +44,14 @@ class FakeYTMusic:
             for i in range(3)
         ]
 
+    def get_watch_playlist(self, videoId=None, limit=25, radio=False, **kw):
+        FakeYTMusic.calls.append(f"radio:{videoId}")
+        return {"tracks": [
+            {"videoId": vid, "title": f"Like {videoId} #{i}", "artists": [{"name": f"Artist {i}"}],
+             "thumbnail": [{"url": "https://lh3.test/r=w60-h60"}], "length": "3:20"}
+            for i, vid in enumerate([videoId] + [f"{videoId}r{i}" for i in range(1, 12)])
+        ]}
+
 
 import ytmusicapi  # noqa: E402
 
@@ -125,6 +133,9 @@ def client(net, resolver, monkeypatch):
     main._warming.clear()
     main._warm_times.clear()
     main._mode_stats.clear()
+    main._radio_cache.clear()
+    main._for_you_cache.clear()
+    main._auto_dl_queue.clear()
     monkeypatch.setattr(main, "_preferred_attempt", None)
     monkeypatch.setattr(main, "_bot_block_until", 0.0)
     monkeypatch.setattr(main, "_background_lookups", 0)

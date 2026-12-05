@@ -310,5 +310,48 @@
   const artist = document.getElementById("playerArtist");
   if (artist && artist.textContent.trim() === "Velvet") artist.textContent = "Pick a song to start";
 
+  // ---------- Radio button + remembered "keep playing" setting ----------
+  document.getElementById("radioBtn")?.addEventListener("click", () => startRadio());
+  document.querySelectorAll(".autoplay-btn").forEach(b => b.classList.toggle("active", state.autoplay));
+
+  // ---------- Download liked songs automatically ----------
+  const autoToggle = document.getElementById("autoDlToggle");
+  const autoStatus = document.getElementById("autoDlStatus");
+  const AUTO_HELP = "Songs you like are saved here in the background, so they start instantly and play offline.";
+  let autoTimer = null, lastDone = null;
+  function describeAuto(s) {
+    if (!s.enabled) {
+      return s.liked_not_downloaded
+        ? `${AUTO_HELP} ${s.liked_not_downloaded} liked song${s.liked_not_downloaded === 1 ? " isn't" : "s aren't"} downloaded yet.`
+        : AUTO_HELP;
+    }
+    if (s.current) return `Downloading "${s.current}"… ${s.queued} more waiting.`;
+    if (s.queued) return `${s.queued} liked song${s.queued === 1 ? "" : "s"} waiting to download (one at a time, to stay gentle with YouTube).`;
+    return s.liked_not_downloaded ? "On. Some liked songs couldn't be downloaded yet; Velvet will try again later." : "On. All your liked songs are downloaded.";
+  }
+  async function refreshAuto() {
+    try {
+      const st = await fetch("/api/auto-download").then(r => r.json());
+      if (autoToggle) autoToggle.checked = st.enabled;
+      if (autoStatus) autoStatus.textContent = describeAuto(st);
+      if (lastDone !== null && st.done > lastDone && document.getElementById("view-downloads")?.classList.contains("active")) loadDownloads();
+      lastDone = st.done;
+      clearTimeout(autoTimer);
+      if (st.enabled && (st.queued || st.current)) autoTimer = setTimeout(refreshAuto, 5000);
+    } catch {}
+  }
+  autoToggle?.addEventListener("change", async () => {
+    const res = await fetch("/api/auto-download", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: autoToggle.checked }) });
+    const st = await res.json();
+    toast(st.enabled ? (st.queued ? `Downloading ${st.queued} liked song${st.queued === 1 ? "" : "s"} in the background` : "Liked songs will now download automatically")
+                     : "Automatic downloads are off");
+    refreshAuto();
+  });
+  document.addEventListener("velvet:favorite", () => setTimeout(refreshAuto, 500));
+  const origSwitch = window.switchView;
+  window.switchView = function (name) { origSwitch(name); if (name === "downloads") refreshAuto(); };
+  refreshAuto();
+
   markNowPlaying();
 })();

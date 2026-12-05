@@ -328,3 +328,23 @@ body.is-buffering .play-btn::after, body.is-buffering .fs-play::after { border-t
 #heroSubtitle { text-transform: none !important; }
 #heroSubtitle::first-letter { text-transform: none !important; }
 .dl-scan-label { font-size: 0.8rem; color: var(--ivory-2); margin: 4px 2px 8px; }
+
+/* ---------- On/off switch (auto-download) ---------- */
+.auto-dl { margin: 0 0 14px; padding: 14px 16px; border-radius: 14px; background: rgba(20, 7, 13, 0.4); border: 1px solid var(--border); }
+.switch { display: flex; align-items: flex-start; gap: 14px; cursor: pointer; }
+.switch input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.switch-track {
+  flex-shrink: 0; width: 42px; height: 24px; border-radius: 999px; margin-top: 1px; position: relative;
+  background: rgba(255, 228, 236, 0.16); transition: background 0.2s;
+}
+.switch-track::after {
+  content: ""; position: absolute; top: 3px; left: 3px; width: 18px; height: 18px; border-radius: 50%;
+  background: var(--ivory); transition: transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+.switch input:checked + .switch-track { background: var(--brass); }
+.switch input:checked + .switch-track::after { transform: translateX(18px); background: #2a0d19; }
+.switch input:focus-visible + .switch-track { outline: 2px solid var(--brass); outline-offset: 2px; }
+.switch-text { display: flex; flex-direction: column; gap: 3px; }
+.switch-title { font-weight: 650; font-size: 0.9rem; }
+.switch-help { font-size: 0.78rem; color: var(--ivory-2); line-height: 1.45; }
+.mix-card.is-empty { cursor: default; }
