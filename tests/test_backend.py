@@ -3,6 +3,8 @@ import time
 
 from conftest import FakeYTMusic, main
 
+REAL_IS_LOCAL = main._is_local_client  # saved before the test client fixture replaces it
+
 REAL_RESOLVE = main.resolve_stream_url  # saved before any test replaces it
 
 
@@ -679,3 +681,38 @@ def test_passwords_are_stored_hashed():
     stored = main._hash_password("velvet-at-home")
     assert "velvet-at-home" not in stored and stored.startswith("pbkdf2$")
     assert main._check_password("velvet-at-home", stored) and not main._check_password("nope", stored)
+
+
+def test_requests_relayed_by_tunnels_are_not_trusted_as_local():
+    """ngrok / Cloudflare Tunnel run on this computer, so their visitors also come from 127.0.0.1."""
+    import types
+    def req(ip, **headers):
+        return types.SimpleNamespace(client=types.SimpleNamespace(host=ip), headers={k.lower(): v for k, v in headers.items()})
+    assert REAL_IS_LOCAL(req("127.0.0.1"))
+    assert REAL_IS_LOCAL(req("::1"))
+    assert not REAL_IS_LOCAL(req("192.168.1.20"))
+    assert not REAL_IS_LOCAL(req("127.0.0.1", **{"X-Forwarded-For": "203.0.113.9"}))
+    assert not REAL_IS_LOCAL(req("127.0.0.1", **{"CF-Connecting-IP": "203.0.113.9"}))
+    assert not REAL_IS_LOCAL(req("127.0.0.1", **{"Forwarded": "for=203.0.113.9"}))
+
+
+def test_tunnelled_visitors_are_refused_when_phone_mode_is_off(client, monkeypatch):
+    monkeypatch.setattr(main, "_is_local_client", REAL_IS_LOCAL)
+    monkeypatch.setattr(main, "LAN_MODE", False)
+    r = client.get("/api/health", headers={"X-Forwarded-For": "203.0.113.9"})
+    assert r.status_code == 403
+
+
+def test_new_installs_keep_the_library_outside_the_app_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(main, "APP_DIR", tmp_path / "app")
+    monkeypatch.setenv("APPDATA", str(tmp_path / "roaming"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "share"))
+    monkeypatch.setattr(main.Path, "home", staticmethod(lambda: tmp_path / "home"))
+    db = main._default_db_path()
+    assert "app" not in db.parts and db.name == "velvet.db" and db.parent.name == "Velvet"
+
+
+def test_existing_installs_keep_their_database(tmp_path, monkeypatch):
+    (tmp_path / "velvet.db").write_bytes(b"")
+    monkeypatch.setattr(main, "APP_DIR", tmp_path)
+    assert main._default_db_path() == tmp_path / "velvet.db"

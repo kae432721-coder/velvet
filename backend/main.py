@@ -24,9 +24,33 @@ except Exception:
 
 APP_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = APP_DIR / "frontend"
+
+
+def _user_data_dir() -> Path:
+    """Where your library lives: your user folder, not the app folder, so updating or
+    re-downloading Velvet never touches your likes, playlists and history."""
+    import sys
+    if sys.platform == "win32":
+        base = Path(os.environ.get("APPDATA") or Path.home() / "AppData" / "Roaming")
+    elif sys.platform == "darwin":
+        base = Path.home() / "Library" / "Application Support"
+    else:
+        base = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share")
+    return base / "Velvet"
+
+
+def _default_db_path() -> Path:
+    legacy = APP_DIR / "velvet.db"   # copies set up before this change keep using their database
+    if legacy.exists():
+        return legacy
+    folder = _user_data_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder / "velvet.db"
+
+
 # Both can be overridden with environment variables (the test suite uses a temporary folder)
 MUSIC_DIR = Path(os.environ.get("VELVET_MUSIC_DIR") or Path.home() / "Music" / "Velvet")
-DB_PATH = Path(os.environ.get("VELVET_DB") or APP_DIR / "velvet.db")
+DB_PATH = Path(os.environ.get("VELVET_DB") or _default_db_path())
 
 MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -109,9 +133,18 @@ if LAN_MODE:
     ALLOWED_ORIGINS.extend(f"http://{a}:{PORT}" for a in LAN_ADDRESSES)
 
 
+# Headers added by reverse proxies and tunnel tools (ngrok, Cloudflare Tunnel, ...). Those tools run on
+# this computer, so their visitors arrive from 127.0.0.1 too; these headers show they came from elsewhere.
+_FORWARDING_HEADERS = ("x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded",
+                       "cf-connecting-ip", "cf-ray", "true-client-ip", "ngrok-trace-id")
+
+
 def _is_local_client(request: Request) -> bool:
+    """True only for requests made on this computer itself, never for anything relayed from outside."""
     host = request.client.host if request.client else ""
-    return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+    if not (host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")):
+        return False
+    return not any(h in request.headers for h in _FORWARDING_HEADERS)
 
 
 def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
@@ -398,6 +431,7 @@ def health():
         "status": "ok",
         "saavn": HAS_SAAVN,
         "music_dir": str(MUSIC_DIR),
+        "library_file": str(DB_PATH),
         "stream_lookups": {
             "done": st["count"],
             "failed": st["failures"],

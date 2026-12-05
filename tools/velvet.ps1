@@ -187,6 +187,12 @@ function Show-Logs([string[]] $opts) {
 function Update-Velvet {
   Test-Setup
   $wasRunning = [bool](Get-Health)
+  if (-not (Test-Path (Join-Path $Root ".git"))) {
+    Write-Warn2 "This copy wasn't downloaded with git, so it can't update itself."
+    Write-Info "Download the latest Velvet zip, unpack it over this folder, and run Install-Velvet.bat."
+    Write-Info "Your library is stored separately, so nothing is lost."
+    return
+  }
   Push-Location $Root
   try {
     Write-Info "Getting the latest code..."
