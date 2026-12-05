@@ -184,11 +184,26 @@ def _tuning_reset(monkeypatch, tmp_path):
     monkeypatch.setattr(main, "_mode_stats", {})
     monkeypatch.setattr(main, "_bot_block_until", 0.0)
     monkeypatch.setattr(main, "_probe_client", lambda: _OkProbe())
+    monkeypatch.setattr(main, "FAST_LOOKUPS", True)  # these tests cover the fast-mode logic
 
 
-def test_default_fast_mode_is_never_used():
+def test_fast_modes_are_off_by_default(monkeypatch):
+    monkeypatch.setattr(main, "FAST_LOOKUPS", False)
+    assert all(not fast for _, fast in main._all_modes())
+    assert len(main._all_modes()) == 3
+
+
+def test_default_fast_mode_is_never_used(monkeypatch):
+    monkeypatch.setattr(main, "FAST_LOOKUPS", True)
     assert (None, True) not in main._all_modes()
     assert (None, False) in main._all_modes() and (["mweb"], True) in main._all_modes()
+
+
+def test_saved_fast_mode_is_ignored_when_fast_is_off(monkeypatch):
+    monkeypatch.setattr(main, "FAST_LOOKUPS", False)
+    monkeypatch.setattr(main, "_preferred_attempt", (["mweb"], True))
+    monkeypatch.setattr(main, "_mode_stats", {})
+    assert main._resolve_attempt_order()[0] == (None, False)
 
 
 def test_fast_lookup_falls_back_to_full(monkeypatch, tmp_path):

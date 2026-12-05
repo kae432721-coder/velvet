@@ -445,10 +445,16 @@ def _note_mode(mode, ok: bool, ms: float = 0.0, bot: bool = False):
         _save_tuning()  # write occasionally, not on every lookup
 
 
+# Fast (shortcut) lookups triggered YouTube's bot check or failed for every client on this
+# connection (measured 2026-12-05), so they're off unless VELVET_FAST_LOOKUPS=1 is set.
+FAST_LOOKUPS = os.environ.get("VELVET_FAST_LOOKUPS") == "1"
+
+
 def _all_modes() -> list:
-    # The default (web) client needs the watch page YouTube's bot check relies on, so skipping it
-    # ("default fast") triggered "Sign in to confirm you're not a bot" on your machine. Never use it.
-    return [(c, f) for c in _YT_CLIENTS for f in (True, False) if c is not None or not f]
+    # The default (web) client needs the watch page YouTube's bot check relies on, so "default fast"
+    # is never used, even when fast lookups are enabled.
+    return [(c, f) for c in _YT_CLIENTS for f in (True, False)
+            if (c is not None or not f) and (FAST_LOOKUPS or not f)]
 
 
 def _mode_from_name(name: str):
@@ -576,6 +582,9 @@ def _stream_url_ttl(url: str) -> float:
     return 30 * 60
 
 
+_foreground_lookups = 0
+
+
 async def get_stream_source(track_id: str, force: bool = False, background: bool = False):
     """Return (url, headers) for a track, resolving at most once even if several requests arrive together."""
     if not force:
@@ -594,7 +603,12 @@ async def get_stream_source(track_id: str, force: bool = False, background: bool
             explore = _background_lookups % _EXPLORE_EVERY == 1  # 1st, 7th, 13th ... background lookup
             url = await resolve_stream_url(track_id, explore=explore) if explore else await resolve_stream_url(track_id)
         else:
-            url = await resolve_stream_url(track_id)
+            global _foreground_lookups
+            _foreground_lookups += 1
+            try:
+                url = await resolve_stream_url(track_id)
+            finally:
+                _foreground_lookups -= 1
         stash = getattr(resolve_stream_url, "headers", {})
         headers = dict(stash.pop(url, None) or {"User-Agent": "Mozilla/5.0"})
         _stream_cache.set(track_id, (url, headers), ttl=_stream_url_ttl(url))
@@ -604,10 +618,10 @@ async def get_stream_source(track_id: str, force: bool = False, background: bool
 
 # Get stream URLs ready for tracks the user is likely to press (top of Home, top search results,
 # hovered cards). At most 2 lookups run at once in the background so playback is never starved.
-_warm_sem = asyncio.Semaphore(2)
+_warm_sem = asyncio.Semaphore(1)  # one background lookup at a time: parallel ones slowed every lookup 2-5x
 _warming: set = set()
 _WARM_MAX_PENDING = 24
-_WARM_BUDGET = 30            # at most this many background lookups ...
+_WARM_BUDGET = 20            # at most this many background lookups ...
 _WARM_WINDOW = 10 * 60       # ... per 10 minutes, to keep request volume to YouTube modest
 _warm_times: list = []
 
@@ -643,6 +657,9 @@ def warm_streams(track_ids, limit: int):
 async def _warm_one(tid: str):
     try:
         async with _warm_sem:
+            # never compete with a song the user actually clicked
+            while _foreground_lookups > 0:
+                await asyncio.sleep(0.25)
             if not _stream_cache.get(tid) and time.time() >= _bot_block_until:
                 await get_stream_source(tid, background=True)
     except Exception as e:
