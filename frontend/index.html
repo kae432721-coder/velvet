@@ -6,41 +6,17 @@
   <title>Velvet</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Noto+Sans+Devanagari:wght@400;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wdth,wght@12..96,75..100,300..800&family=JetBrains+Mono:wght@400;500&family=Noto+Sans+Devanagari:wght@400;600;700&display=swap" rel="stylesheet" />
   <script src="https://unpkg.com/lucide@1.88.0/dist/umd/lucide.min.js"></script>
   <link rel="stylesheet" href="style.css" />
+  <link rel="stylesheet" href="theme.css" />
 </head>
 <body>
-  <!-- Ambient Background + 3 Rotating Geometric Figures + Subtle ASCII -->
+  <!-- Crushed-velvet backdrop: soft folds + fine pile over the theme colour -->
   <div class="ambient" aria-hidden="true">
-    <svg class="geo geo-1" viewBox="0 0 400 400" fill="none">
-      <circle cx="200" cy="200" r="176" stroke="#f7b2c0" stroke-width="1.2" stroke-dasharray="5 10" />
-      <circle cx="200" cy="200" r="124" stroke="#ffffff" stroke-width="0.9" />
-      <ellipse cx="200" cy="200" rx="176" ry="60" stroke="#f7b2c0" stroke-width="1" transform="rotate(30 200 200)" />
-      <line x1="200" y1="12" x2="200" y2="388" stroke="#ffffff" stroke-width="0.7" stroke-dasharray="3 8" />
-    </svg>
-    <svg class="geo geo-2" viewBox="0 0 300 300" fill="none">
-      <polygon points="150,16 284,150 150,284 16,150" stroke="#ffffff" stroke-width="1.2" />
-      <polygon points="150,58 242,150 150,242 58,150" stroke="#f7b2c0" stroke-width="1" stroke-dasharray="5 6" />
-      <line x1="150" y1="16" x2="150" y2="284" stroke="#ffffff" stroke-width="0.7" />
-      <line x1="16" y1="150" x2="284" y2="150" stroke="#ffffff" stroke-width="0.7" />
-    </svg>
-    <svg class="geo geo-3" viewBox="0 0 240 240" fill="none">
-      <polygon points="120,16 210,68 210,172 120,224 30,172 30,68" stroke="#ffffff" stroke-width="1.2" />
-      <polygon points="120,50 180,85 180,155 120,190 60,155 60,85" stroke="#f7b2c0" stroke-width="0.9" stroke-dasharray="4 6" />
-    </svg>
-    <pre class="ascii-bg">
-      .:-=++**++=-:.
-    .-+*#%@@@@@@%#*+-.
-   -+*%@@@#*==*#@@@%*+-
-  =*#@@%+: .::. :+%@@#*=
-  *#@@%=  :+**+:  =%@@#*
-  *#@@%=  :+**+:  =%@@#*
-  =*#@@%+: .::. :+%@@#*=
-   -+*%@@@#*==*#@@@%*+-
-    .-+*#%@@@@@@%#*+-.
-      .:-=++**++=-:.
-    </pre>
+    <div class="velvet-drape"></div>
+    <div class="velvet-pile"></div>
+    <div class="velvet-sheen"></div>
   </div>
 
   <!-- Slide-in Detached Glass Sidebar -->
@@ -105,14 +81,14 @@
           <!-- 01 / FOR YOU -->
           <div class="v-section">
             <div class="sec-head">
-              <h2 class="sec-title"><span class="sec-num">01</span> For You</h2>
-              <button id="heroPlayBtn" class="sec-pill">Play Mix</button>
+              <h2 class="sec-title">For you</h2>
+              <button id="heroPlayBtn" class="sec-pill">Play the mix</button>
             </div>
             <div class="mix-grid">
               <div class="mix-card" id="heroBanner" onclick="document.getElementById('heroPlayBtn').click()">
                 <div class="mix-art-cluster" id="heroArtCluster"></div>
                 <div class="mix-meta">
-                  <div class="mix-kicker">Featured Mix</div>
+                  <div class="mix-kicker">Top charts</div>
                   <div class="mix-title" id="heroTitle">English Hits</div>
                   <div class="mix-sub" id="heroSubtitle">Kick back to the best new and trending tracks</div>
                 </div>
@@ -120,8 +96,8 @@
               <div class="mix-card" id="madeForYouCard">
                 <div class="mix-art c-plum"></div>
                 <div class="mix-meta">
-                  <div class="mix-kicker">Daily Rotation</div>
-                  <div class="mix-title">Made For You</div>
+                  <div class="mix-kicker">From your listening</div>
+                  <div class="mix-title">Made for you</div>
                   <div class="mix-sub">Curated from your likes &amp; listening history</div>
                 </div>
               </div>
@@ -134,7 +110,7 @@
           <!-- 02 / RECENT PLAYS -->
           <div id="recentShelfWrap" class="v-section hidden">
             <div class="sec-head">
-              <h2 class="sec-title"><span class="sec-num">02</span> Recent Plays</h2>
+              <h2 class="sec-title">Recently played</h2>
             </div>
             <div class="card-row" id="recentRow"></div>
           </div>

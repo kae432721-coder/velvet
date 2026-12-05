@@ -109,7 +109,7 @@
   status.id = "playerStatus";
   status.className = "player-status";
   meta?.appendChild(status);
-  let slowTimer = null, errorStreak = 0;
+  let slowTimer = null, errorStreak = 0, sheenTimer = null;
 
   function setBuffering(on) {
     document.body.classList.toggle("is-buffering", on);
@@ -129,6 +129,12 @@
     setBuffering(true);
     document.getElementById("timeDisplay").textContent = "Loading…";
     markNowPlaying();
+    // a single sheen passes across the velvet when the song changes
+    document.body.classList.remove("track-changed");
+    void document.body.offsetWidth;
+    document.body.classList.add("track-changed");
+    clearTimeout(sheenTimer);
+    sheenTimer = setTimeout(() => document.body.classList.remove("track-changed"), 1700);
   });
   audio.addEventListener("waiting", () => setBuffering(true));
   ["playing", "pause", "canplaythrough"].forEach(ev => audio.addEventListener(ev, () => {
