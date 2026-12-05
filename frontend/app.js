@@ -1299,3 +1299,224 @@ async function loadMadeForYou() {
     lucide.createIcons();
   } catch (e) { console.warn("Made For You failed:", e); }
 }
+/* VELVET_V6_BRIDGE */
+(function initVelvetV6Bridge() {
+  const drawer = document.getElementById("navDrawer");
+  const backdrop = document.getElementById("drawerBackdrop");
+  const openDrawer = () => { drawer?.classList.add("open"); backdrop?.classList.remove("hidden"); };
+  const closeDrawer = () => { drawer?.classList.remove("open"); backdrop?.classList.add("hidden"); };
+
+  document.getElementById("menuToggleBtn")?.addEventListener("click", openDrawer);
+  document.getElementById("closeDrawerBtn")?.addEventListener("click", closeDrawer);
+  backdrop?.addEventListener("click", closeDrawer);
+  document.querySelectorAll(".nav-item").forEach(b => b.addEventListener("click", closeDrawer));
+
+  // Right stage Lyrics / Up Next switch
+  document.querySelectorAll(".seg-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".seg-btn").forEach(b => b.classList.toggle("active", b === btn));
+      if (btn.dataset.stagetab === "queue") document.getElementById("queueDrawer")?.classList.remove("hidden");
+    });
+  });
+
+  // Sync Queue Count Badge + Artwork Placeholder + Inline Stage Lyrics
+  const origRenderQueue = window.renderQueue;
+  window.renderQueue = function() {
+    if (typeof origRenderQueue === "function") origRenderQueue();
+    const countEl = document.getElementById("queueCount");
+    const qBtn = document.getElementById("queueToggleBtn");
+    if (countEl) countEl.textContent = state.queue.length;
+    if (qBtn) qBtn.classList.toggle("has-queue", state.queue.length > 0);
+  };
+
+  const origPlayTrack = window.playTrack;
+  window.playTrack = async function(track) {
+    document.getElementById("playerArtPlaceholder")?.classList.toggle("hidden", !!(track && track.thumbnail));
+    return origPlayTrack ? origPlayTrack(track) : null;
+  };
+
+  audio.addEventListener("timeupdate", () => {
+    const box = document.getElementById("stageLyricsBox");
+    if (!box || !state.lyrics.length || state.activeLyricIdx < 0) return;
+    const i = state.activeLyricIdx;
+    const prev = state.lyrics[i - 1]?.text || "";
+    const cur = state.lyrics[i]?.text || "";
+    const next = state.lyrics[i + 1]?.text || "";
+    box.innerHTML = `<div class="lyr">${prev}</div><div class="lyr active">${cur}</div><div class="lyr">${next}</div>`;
+  });
+})();
+
+
+/* VELVET_V6_LAYOUT_FIX */
+(function applyV6LayoutFix() {
+  let stageTab = "lyrics";
+
+  function renderStageInlineQueue() {
+    const box = document.getElementById("stageLyricsBox");
+    if (!box || stageTab !== "queue") return;
+    const upcoming = state.queue.slice(state.currentIndex + 1, state.currentIndex + 4);
+    if (!upcoming.length) {
+      box.innerHTML = `<div class="lyr">Queue is empty — play any mix or track</div>`;
+      return;
+    }
+    box.innerHTML = "";
+    upcoming.forEach((t, offset) => {
+      const idx = state.currentIndex + 1 + offset;
+      const row = document.createElement("div");
+      row.className = "stage-upnext-row";
+      row.innerHTML = `
+        <img src="${t.thumbnail || ""}" alt="" />
+        <div class="stage-upnext-meta">
+          <div class="stage-upnext-t">${t.title}</div>
+          <div class="stage-upnext-a">${t.artist}</div>
+        </div>
+      `;
+      row.addEventListener("click", () => {
+        state.currentIndex = idx;
+        playTrack(state.queue[idx]);
+        renderQueue();
+      });
+      box.appendChild(row);
+    });
+  }
+
+  // Re-bind right stage Lyrics / Up Next segmented toggle cleanly
+  document.querySelectorAll(".seg-btn").forEach(btn => {
+    const clone = btn.cloneNode(true);
+    btn.parentNode.replaceChild(clone, btn);
+    clone.addEventListener("click", () => {
+      stageTab = clone.dataset.stagetab || "lyrics";
+      document.querySelectorAll(".seg-btn").forEach(b => b.classList.toggle("active", b === clone));
+      if (stageTab === "queue") {
+        renderStageInlineQueue();
+      } else {
+        const box = document.getElementById("stageLyricsBox");
+        if (box && state.lyrics.length && state.activeLyricIdx >= 0) {
+          const i = state.activeLyricIdx;
+          box.innerHTML = `<div class="lyr">${state.lyrics[i - 1]?.text || ""}</div><div class="lyr active">${state.lyrics[i]?.text || ""}</div><div class="lyr">${state.lyrics[i + 1]?.text || ""}</div>`;
+        } else if (box) {
+          box.innerHTML = `<div class="lyr">Play any track to sync lyrics</div><div class="lyr active">Velvet Live Stage</div><div class="lyr">Press F for fullscreen lyrics</div>`;
+        }
+      }
+    });
+  });
+
+  // Only update stageLyricsBox on timeupdate when Lyrics tab is active
+  const origRenderQueue = window.renderQueue;
+  window.renderQueue = function() {
+    if (typeof origRenderQueue === "function") origRenderQueue();
+    if (stageTab === "queue") renderStageInlineQueue();
+  };
+
+  // Populate 01 For You -> Made For You card instead of duplicating a 10-card shelf
+  window.loadMadeForYou = async function() {
+    document.getElementById("madeForYouShelf")?.remove();
+    const card = document.getElementById("madeForYouCard");
+    if (!card) return;
+    try {
+      const [statsRes, favRes] = await Promise.all([fetch("/api/stats"), fetch("/api/favorites")]);
+      const stats = await statsRes.json();
+      const favs = await favRes.json();
+      const artists = [...new Set([
+        ...(stats.top_artists || []).map(a => a.artist),
+        ...(favs.favorites || []).map(f => f.artist)
+      ].filter(Boolean))].slice(0, 3);
+      if (!artists.length) return;
+      const queries = await Promise.all(
+        artists.map(a => fetch(`/api/search?q=${encodeURIComponent(a)}&source=ytm&limit=4`).then(r => r.json()).catch(() => ({ results: [] })))
+      );
+      const seen = new Set();
+      const mix = queries.flatMap(q => q.results || []).filter(t => t.id && !seen.has(t.id) && seen.add(t.id)).slice(0, 12);
+      if (!mix.length) return;
+      const art = card.querySelector(".mix-art");
+      if (art && mix[0].thumbnail) art.innerHTML = `<img src="${mix[0].thumbnail}" alt="" style="width:100%;height:100%;object-fit:cover;" />`;
+      const sub = card.querySelector(".mix-sub");
+      if (sub) sub.textContent = `${artists.join(", ")} · ${mix.length} tracks`;
+      card.onclick = () => playFromList(mix, 0);
+    } catch {}
+  };
+
+  // Render Recent Plays as 5 borderless rows; cap shelf rows to 4 cards
+  const origRenderCardRow = window.renderCardRow;
+  window.renderCardRow = function(container, tracks) {
+    if (container && container.id === "recentRow") {
+      container.innerHTML = "";
+      tracks.forEach((t, idx) => {
+        const row = document.createElement("div");
+        row.className = "v-recent-row";
+        row.innerHTML = `
+          <span class="v-r-num">${String(idx + 1).padStart(2, "0")}</span>
+          <img class="v-r-art" src="${t.thumbnail || ""}" alt="" loading="lazy" />
+          <div style="min-width:0;"><div class="v-r-title">${t.title}</div><div class="v-r-artist">${t.artist}</div></div>
+          <button class="i-btn" title="Play Next"><i data-lucide="list-start" style="width:14px;height:14px"></i></button>
+        `;
+        row.addEventListener("click", (e) => { if (!e.target.closest("button")) playFromList(tracks, idx); });
+        row.querySelector("button").addEventListener("click", (e) => { e.stopPropagation(); playNext(t); });
+        container.appendChild(row);
+      });
+      lucide.createIcons();
+      return;
+    }
+    return origRenderCardRow(container, tracks);
+  };
+
+  if (typeof loadHome === "function") loadHome(state.lang);
+})();
+
+
+
+/* VELVET_V6_CAROUSEL */
+(function initShelfCarousels() {
+  function enhanceShelves() {
+    document.querySelectorAll("#dynamicShelves .shelf").forEach(shelf => {
+      const header = shelf.querySelector(".shelf-header");
+      const row = shelf.querySelector(".card-row");
+      if (!header || !row || row.dataset.carouselReady) return;
+      row.dataset.carouselReady = "1";
+
+      // Add subtle < > scroll buttons to shelf header
+      const nav = document.createElement("div");
+      nav.className = "shelf-nav";
+      nav.innerHTML = `
+        <button class="shelf-arrow" data-dir="-1" aria-label="Scroll left">&#8249;</button>
+        <button class="shelf-arrow" data-dir="1" aria-label="Scroll right">&#8250;</button>
+      `;
+      nav.querySelectorAll(".shelf-arrow").forEach(btn => {
+        btn.addEventListener("click", () => {
+          row.scrollBy({ left: parseInt(btn.dataset.dir, 10) * 460, behavior: "smooth" });
+        });
+      });
+      header.appendChild(nav);
+
+      // Click-and-drag horizontal scroll (preserves normal track clicks)
+      let isDown = false, startX = 0, startScroll = 0, dragged = false;
+      row.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || e.target.closest("button")) return;
+        isDown = true; dragged = false;
+        startX = e.pageX; startScroll = row.scrollLeft;
+        row.classList.add("dragging");
+      });
+      window.addEventListener("mouseup", () => {
+        if (!isDown) return;
+        isDown = false;
+        row.classList.remove("dragging");
+      });
+      row.addEventListener("mousemove", (e) => {
+        if (!isDown) return;
+        const dx = e.pageX - startX;
+        if (Math.abs(dx) > 6) dragged = true;
+        if (dragged) row.scrollLeft = startScroll - dx * 1.25;
+      });
+      row.addEventListener("click", (e) => {
+        if (dragged) { e.preventDefault(); e.stopPropagation(); dragged = false; }
+      }, true);
+    });
+  }
+
+  const target = document.getElementById("dynamicShelves");
+  if (target) {
+    new MutationObserver(enhanceShelves).observe(target, { childList: true });
+    enhanceShelves();
+  }
+  if (typeof loadHome === "function") loadHome(state.lang);
+})();

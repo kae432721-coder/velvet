@@ -4,3 +4,9 @@ __pycache__/
 velvet.db
 *.log
 .DS_Store
+
+build/
+dist/
+*.spec
+
+frontend/backup_pre_v6/
