@@ -48,7 +48,7 @@ The installer tells you if Python 3.10+ or ffmpeg is missing and how to install 
 - **Downloads:** save songs as `.m4a` files with title, artist and cover art inside, in your `Music\Velvet` folder. Downloaded songs start instantly and play offline. Turn on **Download liked songs automatically** to save everything you like. The Downloads page shows where the files are and can open the folder for you.
 - **Playlists:** create, rename, reorder, remove songs (with undo), or import an existing playlist by pasting its link.
 - **Lyrics** that follow the song, plus a fullscreen lyrics view and a focus mode with a visualizer.
-- **Look and sound:** 10 background colours (or colours from the album art), a 5-band equalizer, slowed + reverb, crossfade and a sleep timer.
+- **Look and sound:** a velvet or live ocean-waves background (a moonlit sea that swells with the bass), 10 background colours (or colours from the album art), a 5-band equalizer, slowed + reverb, crossfade and a sleep timer.
 - **Keyboard:** press `?` in Velvet to see every shortcut. `Space` plays or pauses, `←`/`→` seek, `↑`/`↓` change volume.
 
 The first time you play a song it can take a few seconds to start. After that it's fast, and Velvet prepares the songs you're likely to play next in the background.
@@ -139,7 +139,7 @@ Tests run automatically on GitHub for every push (`.github/workflows/tests.yml`)
 | Folder | What's in it |
 |---|---|
 | `backend/main.py` | The server (FastAPI) |
-| `frontend/` | The app: `app.js` (player and library), `ux.js` (feedback, volume, shortcuts), `browse.js` (playlists, artists, phone settings), `theme.css` |
+| `frontend/` | The app: `app.js` (player and library), `ux.js` (feedback, volume, shortcuts), `browse.js` (playlists, artists, phone settings), `ocean.js` (the ocean background), `theme.css` |
 | `tools/` | Installers, the `velvet` command and the benchmark |
 | `tests/` | Backend tests |
 | `cli.py` | A small terminal client: `python cli.py` |

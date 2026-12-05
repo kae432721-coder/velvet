@@ -227,7 +227,22 @@
         <!-- SETTINGS -->
         <section id="view-settings" class="view">
           <h2 class="page-title">Look &amp; sound</h2>
-          <p class="muted" style="margin:6px 0 20px;">Choose a background colour and tune how your music sounds.</p>
+          <p class="muted" style="margin:6px 0 20px;">Choose a background and tune how your music sounds.</p>
+          <div class="micro-label" id="bgChoiceLabel">Background</div>
+          <div class="bg-choice" id="bgChoice" role="radiogroup" aria-labelledby="bgChoiceLabel">
+            <button type="button" class="bg-option" data-bg="velvet" role="radio" aria-checked="true">
+              <span class="bg-swatch bg-swatch-velvet" aria-hidden="true"></span>
+              <span class="bg-text"><b>Velvet</b><small>Soft folds of fabric</small></span>
+            </button>
+            <button type="button" class="bg-option" data-bg="ocean" role="radio" aria-checked="false">
+              <canvas class="bg-swatch" id="oceanPreview" width="320" height="180" aria-hidden="true"></canvas>
+              <span class="bg-text"><b>Ocean waves</b><small>A moonlit sea that swells with the music</small></span>
+            </button>
+          </div>
+          <label class="sea-tint-row" id="seaTintRow" hidden>
+            <input type="checkbox" id="seaTint" />
+            <span>Colour the sea with the background colour below <small>(otherwise it stays night blue)</small></span>
+          </label>
           <div class="micro-label">Background colour</div>
           <div class="preset-grid" id="presetGrid"></div>
 
@@ -452,5 +467,6 @@
   <script src="app.js"></script>
   <script src="ux.js"></script>
   <script src="browse.js"></script>
+  <script src="ocean.js"></script>
 </body>
 </html>
