@@ -65,7 +65,7 @@
       </button>
 
       <div class="lang-pills" id="langPills">
-        <button class="pill active" data-lang="English"><span>✦</span><span>All</span></button>
+        <button class="pill active" data-lang="All" data-tip="Hits from all four languages"><span>✦</span><span>All</span></button>
         <button class="pill" data-lang="English">English</button>
         <button class="pill" data-lang="Hindi">Hindi</button>
         <button class="pill" data-lang="Punjabi">Punjabi</button>
@@ -166,26 +166,40 @@
         <!-- DOWNLOADS -->
         <section id="view-downloads" class="view">
           <div class="page-header-row">
-            <h2 class="page-title">Downloaded Tracks</h2>
-            <button id="shuffleDownloadsBtn" class="pill active">Shuffle Offline</button>
+            <h2 class="page-title">Downloads</h2>
+            <button id="shuffleDownloadsBtn" class="pill active">Shuffle downloads</button>
           </div>
+          <div class="dl-where" id="dlWhere">
+            <div class="dl-where-text">
+              <p class="dl-where-title">Where your downloads are</p>
+              <p class="dl-where-path"><span id="musicDirPath">~/Music/Velvet</span></p>
+              <p class="dl-where-help">Velvet saves each song as an .m4a file with its cover and title, so it plays in any music app.
+                A copy also goes to your browser's Downloads folder. To find a song in File Explorer, open this folder,
+                or use the folder button next to any song below.</p>
+            </div>
+            <div class="dl-where-actions">
+              <button id="openMusicDirBtn" class="v-btn v-btn-primary">Open folder</button>
+              <button id="copyMusicDirBtn" class="v-btn v-btn-ghost">Copy path</button>
+            </div>
+          </div>
+          <p class="dl-scan-label">Already have music on this computer? Enter its folder and scan it to add those songs here.</p>
           <div class="search-bar-wrap" style="margin-bottom:18px;">
             <i data-lucide="folder-search"></i>
-            <input type="text" id="localScanPath" value="~/Music" placeholder="Folder path to scan (e.g. ~/Music)" />
-            <button id="scanLocalBtn" class="pill active" style="white-space:nowrap;">Scan Folder</button>
+            <input type="text" id="localScanPath" value="~/Music" placeholder="Add songs already on your computer: folder path, e.g. ~/Music" aria-label="Folder to scan for music" />
+            <button id="scanLocalBtn" class="pill active" style="white-space:nowrap;">Scan folder</button>
           </div>
           <div id="downloadsList" class="track-list"></div>
         </section>
 
         <!-- SETTINGS -->
         <section id="view-settings" class="view">
-          <h2 class="page-title">Theme &amp; Audio Studio</h2>
-          <p class="muted" style="margin:6px 0 20px;">Curated dark-mode OKLCH gradients and 5-band audio engine.</p>
-          <div class="micro-label">PRESET GRADIENTS</div>
+          <h2 class="page-title">Look &amp; sound</h2>
+          <p class="muted" style="margin:6px 0 20px;">Choose a background colour and tune how your music sounds.</p>
+          <div class="micro-label">Background colour</div>
           <div class="preset-grid" id="presetGrid"></div>
 
           <div class="customizer-card" style="margin-bottom:20px;">
-            <div class="micro-label">CUSTOM GRADIENT BUILDER</div>
+            <div class="micro-label">Make your own</div>
             <div class="customizer-grid">
               <label class="field"><span>Primary Tone</span><input type="color" id="customColor1" value="#4a1525" /></label>
               <label class="field"><span>Deep Shadow</span><input type="color" id="customColor2" value="#09070a" /></label>
@@ -201,7 +215,7 @@
           </div>
 
           <div class="customizer-card" style="margin-bottom:20px;">
-            <div class="micro-label">AUDIO ENGINE — 5-BAND EQUALIZER</div>
+            <div class="micro-label">Equalizer</div>
             <div class="lang-pills" id="eqPresets" style="margin-bottom:16px;">
               <button class="pill active" data-eq="flat">Flat</button>
               <button class="pill" data-eq="bass">Bass Boost</button>
@@ -225,7 +239,7 @@
           </div>
 
           <div class="customizer-card">
-            <div class="micro-label">PLAYBACK &amp; SHORTCUTS</div>
+            <div class="micro-label">Playback &amp; shortcuts</div>
             <div class="customizer-grid">
               <label class="field"><span>Crossfade (<span id="crossfadeVal">2</span>s)</span><input type="range" id="crossfadeSlider" min="0" max="6" step="1" value="2" /></label>
             </div>

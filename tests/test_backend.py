@@ -48,7 +48,7 @@ def test_home_is_cached_and_language_is_whitelisted(client):
     b = client.get("/api/home?lang=Hindi").json()
     assert len(FakeYTMusic.calls) == calls_after_first == 3, "second load must not search again"
     assert a["shelves"] == b["shelves"]
-    assert client.get("/api/home?lang=<script>").json()["hero"]["title"] == "English Hits"
+    assert client.get("/api/home?lang=<script>").json()["hero"]["title"] == "English hits"
 
 
 def test_stream_resolves_once_for_many_requests(client, resolver, net):
@@ -291,3 +291,43 @@ def test_ydl_options():
 def test_health_reports_lookup_stats(client):
     stats = client.get("/api/health").json()["stream_lookups"]
     assert {"done", "avg_ms", "last_mode", "main_mode", "modes", "warmups_paused_s", "cached_urls"} <= stats.keys()
+
+
+# ---------- Home: "All" mix, titles, folder opening ----------
+
+def test_all_mix_combines_every_language(client):
+    data = client.get("/api/home?lang=All").json()
+    searched = set(FakeYTMusic.calls)
+    for lang in ("English", "Hindi", "Punjabi", "Haryanvi"):
+        assert any(lang in q for q in searched), f"{lang} charts should be part of the mix"
+    assert data["hero"]["title"] == "Top hits in every language"
+    assert len({t["id"] for t in data["hero"]["tracks"]}) == len(data["hero"]["tracks"]), "no duplicates"
+
+
+def test_interleave_takes_turns_between_languages():
+    a = [{"id": "a1"}, {"id": "a2"}]
+    b = [{"id": "b1"}, {"id": "a1"}, {"id": "b2"}]
+    assert [t["id"] for t in main._interleave([a, b], 10)] == ["a1", "b1", "a2", "b2"]
+    assert len(main._interleave([a, b], 3)) == 3
+
+
+def test_home_titles_are_sentence_case(client):
+    shelves = client.get("/api/home?lang=Hindi").json()["shelves"]
+    assert [s["title"] for s in shelves] == ["Bollywood romance", "Trending in Hindi"]
+
+
+def test_downloaded_flag_does_not_leak_into_cache(client, monkeypatch):
+    client.get("/api/home?lang=English")
+    monkeypatch.setattr(main, "get_local_file", lambda tid: main.Path("/x"))
+    assert client.get("/api/home?lang=English").json()["hero"]["tracks"][0]["downloaded"] is True
+    monkeypatch.setattr(main, "get_local_file", lambda tid: None)
+    assert client.get("/api/home?lang=English").json()["hero"]["tracks"][0]["downloaded"] is False
+
+
+def test_open_folder_only_opens_velvet_locations(client, monkeypatch):
+    opened = []
+    monkeypatch.setattr(main, "_reveal_in_file_manager", lambda target, select=False: opened.append((str(target), select)))
+    assert client.post("/api/open-folder").json()["status"] == "opened"
+    assert opened[-1] == (str(main.MUSIC_DIR), False)
+    assert client.post("/api/open-folder?track_id=ytm_not_downloaded").status_code == 404
+    assert client.post("/api/open-folder", headers={"Origin": "https://evil.example"}).status_code == 403

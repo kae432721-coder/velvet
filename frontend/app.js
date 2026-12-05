@@ -1,5 +1,5 @@
 ﻿const state = {
-  lang: "English",
+  lang: "All", // matches the "All" pill that starts selected
   queue: [],
   currentIndex: -1,
   currentTrack: null,
@@ -19,18 +19,26 @@
   userVolume: 1,
 };
 
+// Background colours. Each one is a velvet "light": a glow from the top-left, a second colour
+// pooling bottom-right, and a deep base. Lightness stays low so ivory text keeps strong contrast.
 const PRESETS = [
-  { id: "dynamic", name: "Dynamic Album", desc: "Adapts to cover art", css: "radial-gradient(in oklch circle at 25% 25%, #3d161b 0%, #12080a 55%, #050505 100%)" },
-  { id: "velvet-noir", name: "Velvet Noir", desc: "Deep burgundy → obsidian", css: "radial-gradient(in oklch circle at 25% 20%, #4a1220 0%, #16070c 58%, #050505 100%)" },
-  { id: "midnight", name: "Midnight Indigo", desc: "Abyssal blue → violet dusk", css: "linear-gradient(in oklch 135deg, #101b3d 0%, #1b1133 50%, #07070d 100%)" },
-  { id: "emerald", name: "Emerald Abyss", desc: "Deep forest → teal shadow", css: "radial-gradient(in oklch circle at 75% 20%, #0c362c 0%, #071917 55%, #040808 100%)" },
-  { id: "amber", name: "Amber Ember", desc: "Burnt sienna → espresso", css: "radial-gradient(in oklch circle at 20% 25%, #4a230e 0%, #1a0d07 55%, #070504 100%)" },
-  { id: "cyberplum", name: "Cyberplum", desc: "Rich plum → slate navy", css: "linear-gradient(in oklch 145deg, #36133b 0%, #14172b 55%, #06060a 100%)" },
-  { id: "aurora", name: "Aurora Borealis", desc: "Northern teal → deep indigo", css: "radial-gradient(in oklch at 20% 20%, #0d3b3e 0%, transparent 55%), radial-gradient(in oklch at 80% 75%, #231545 0%, #05060b 70%)" },
-  { id: "crimson", name: "Crimson Dusk", desc: "Smoky scarlet → charcoal", css: "linear-gradient(in oklch 150deg, #420f17 0%, #1c0b14 48%, #070608 100%)" },
-  { id: "oceanic", name: "Oceanic Obsidian", desc: "Deep sapphire → abyss black", css: "radial-gradient(in oklch circle at 30% 15%, #0c2742 0%, #071324 55%, #040508 100%)" },
-  { id: "rosewood", name: "Rosewood Velvet", desc: "Muted rose → warm mahogany", css: "radial-gradient(in oklch circle at 25% 25%, #471c2b 0%, #1f0e14 55%, #080506 100%)" },
+  { id: "dynamic", name: "Album colours", desc: "Follows the cover of the song playing", css: "radial-gradient(70% 60% at 20% 15%, oklch(30% 0.1 12) 0%, transparent 70%), linear-gradient(160deg, oklch(17% 0.05 8), oklch(9% 0.02 355))" },
+  { id: "velvet-noir", name: "Claret", desc: "Deep wine red, the house colour", css: "radial-gradient(70% 60% at 20% 15%, oklch(33% 0.12 10) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, oklch(24% 0.09 350) 0%, transparent 70%), linear-gradient(160deg, oklch(18% 0.06 5), oklch(10% 0.03 355))" },
+  { id: "rani", name: "Rani pink", desc: "Magenta silk fading to plum", css: "radial-gradient(70% 60% at 20% 15%, oklch(34% 0.14 345) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, oklch(24% 0.1 315) 0%, transparent 70%), linear-gradient(160deg, oklch(17% 0.06 335), oklch(9% 0.03 320))" },
+  { id: "marigold", name: "Marigold", desc: "A saffron glow over dark maroon", css: "radial-gradient(65% 55% at 20% 15%, oklch(37% 0.11 62) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, oklch(24% 0.09 22) 0%, transparent 70%), linear-gradient(160deg, oklch(17% 0.06 35), oklch(9% 0.03 20))" },
+  { id: "emerald", name: "Emerald", desc: "Rich green velvet", css: "radial-gradient(70% 60% at 20% 15%, oklch(33% 0.09 162) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, oklch(23% 0.07 185) 0%, transparent 70%), linear-gradient(160deg, oklch(16% 0.04 165), oklch(9% 0.02 175))" },
+  { id: "peacock", name: "Peacock", desc: "Teal and blue, like a peacock feather", css: "radial-gradient(70% 60% at 20% 15%, oklch(34% 0.09 200) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, oklch(26% 0.1 255) 0%, transparent 70%), linear-gradient(160deg, oklch(17% 0.05 215), oklch(9% 0.03 235))" },
+  { id: "oceanic", name: "Sapphire", desc: "Deep sea blue", css: "radial-gradient(70% 60% at 20% 15%, oklch(31% 0.1 248) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, oklch(22% 0.07 230) 0%, transparent 70%), linear-gradient(160deg, oklch(16% 0.05 245), oklch(8% 0.02 250))" },
+  { id: "midnight", name: "Midnight", desc: "Ink blue with a violet edge", css: "radial-gradient(70% 60% at 20% 15%, oklch(30% 0.1 270) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, oklch(25% 0.1 302) 0%, transparent 70%), linear-gradient(160deg, oklch(16% 0.05 265), oklch(9% 0.03 282))" },
+  { id: "aurora", name: "Aurora", desc: "Teal and indigo lights", css: "radial-gradient(60% 55% at 15% 15%, oklch(33% 0.08 190) 0%, transparent 70%), radial-gradient(60% 55% at 85% 80%, oklch(27% 0.11 285) 0%, transparent 70%), linear-gradient(160deg, oklch(15% 0.04 220), oklch(9% 0.03 270))" },
+  { id: "kohl", name: "Kohl", desc: "Soft charcoal, almost no colour", css: "radial-gradient(70% 60% at 20% 15%, oklch(27% 0.012 20) 0%, transparent 70%), linear-gradient(160deg, oklch(16% 0.008 20), oklch(8% 0.005 20))" },
 ];
+// Presets that were removed map to their closest replacement, so a saved choice keeps working
+const RETIRED_PRESETS = { crimson: "velvet-noir", rosewood: "velvet-noir", cyberplum: "rani", amber: "marigold" };
+if (RETIRED_PRESETS[state.activePreset]) {
+  state.activePreset = RETIRED_PRESETS[state.activePreset];
+  try { localStorage.setItem("velvet_preset", state.activePreset); } catch {}
+}
 
 // --- Safety & artwork helpers ---
 // Escape any text before putting it into innerHTML (search queries, track titles, lyrics, playlist names...).
@@ -87,7 +95,7 @@ function applyDynamicHue(seedText, thumbUrl = "") {
     let hash = 0;
     for (let i = 0; i < seedText.length; i++) hash = seedText.charCodeAt(i) + ((hash << 5) - hash);
     const hue = Math.abs(hash) % 360;
-    applyGradientCSS(`radial-gradient(in oklch circle at 25% 25%, oklch(27% 0.09 ${hue}) 0%, oklch(13% 0.04 ${(hue + 25) % 360}) 58%, #050505 100%)`);
+    applyGradientCSS(`radial-gradient(70% 60% at 20% 15%, oklch(31% 0.1 ${hue}) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, oklch(23% 0.08 ${(hue + 30) % 360}) 0%, transparent 70%), linear-gradient(160deg, oklch(16% 0.05 ${hue}), oklch(9% 0.02 ${(hue + 20) % 360}))`);
   };
 
   if (!thumbUrl) { fallback(); return; }
@@ -114,7 +122,7 @@ function applyDynamicHue(seedText, thumbUrl = "") {
       const g1 = Math.round((g / count) * 0.42);
       const b1 = Math.round((b / count) * 0.42);
       const r2 = Math.round(r1 * 0.35), g2 = Math.round(g1 * 0.35), b2 = Math.round(b1 * 0.35);
-      applyGradientCSS(`radial-gradient(in oklch circle at 25% 25%, rgb(${r1}, ${g1}, ${b1}) 0%, rgb(${r2}, ${g2}, ${b2}) 58%, #050505 100%)`);
+      applyGradientCSS(`radial-gradient(70% 60% at 20% 15%, rgb(${r1}, ${g1}, ${b1}) 0%, transparent 70%), radial-gradient(60% 50% at 85% 85%, rgb(${Math.round(r1 * 0.7)}, ${Math.round(g1 * 0.7)}, ${Math.round(b1 * 0.7)}) 0%, transparent 70%), linear-gradient(160deg, rgb(${r2}, ${g2}, ${b2}), #070507)`);
     } catch { fallback(); }
   };
   img.onerror = fallback;
@@ -741,10 +749,12 @@ async function loadDownloads() {
       <img src="${esc(artFor(t))}" alt="" />
       <div class="row-meta"><div class="row-title">${esc(t.title)}</div><div class="row-artist">${esc(t.artist)}</div></div>
       <div class="row-actions">
-        <button class="icon-btn del-dl-btn" data-tip="Delete Offline File" style="color:#f87171"><i data-lucide="trash-2"></i></button>
+        <button class="icon-btn reveal-dl-btn" data-tip="Show in folder"><i data-lucide="folder-open"></i></button>
+        <button class="icon-btn del-dl-btn" data-tip="Delete file" style="color:#f87171"><i data-lucide="trash-2"></i></button>
       </div>
     `;
-    row.addEventListener("click", (e) => { if (!e.target.closest(".del-dl-btn")) playFromList(tracks, idx); });
+    row.addEventListener("click", (e) => { if (!e.target.closest(".row-actions")) playFromList(tracks, idx); });
+    row.querySelector(".reveal-dl-btn").addEventListener("click", (e) => { e.stopPropagation(); openMusicFolder(t.id); });
     row.querySelector(".del-dl-btn").addEventListener("click", async (e) => {
       e.stopPropagation();
       if (!(await confirmDialog(`Delete "${t.title}" from your computer?`, "This removes the audio file and can't be undone.", "Delete file"))) return;
@@ -755,6 +765,28 @@ async function loadDownloads() {
   });
   lucide.createIcons();
 }
+// Show where downloads are saved and open them in File Explorer
+async function openMusicFolder(trackId) {
+  const notify = typeof toast === "function" ? toast : () => {};
+  try {
+    const res = await fetch(`/api/open-folder${trackId ? `?track_id=${encodeURIComponent(trackId)}` : ""}`, { method: "POST" });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Couldn't open the folder");
+    notify(trackId ? "Opened the song's folder in File Explorer" : "Opened your downloads folder");
+  } catch (err) {
+    notify(`${err.message}. You can paste the path into File Explorer instead.`, { type: "error" });
+  }
+}
+fetch("/api/health").then(r => r.json()).then(h => {
+  if (h.music_dir) document.getElementById("musicDirPath").textContent = h.music_dir;
+}).catch(() => {});
+document.getElementById("openMusicDirBtn")?.addEventListener("click", () => openMusicFolder());
+document.getElementById("copyMusicDirBtn")?.addEventListener("click", async () => {
+  const path = document.getElementById("musicDirPath").textContent;
+  try { await navigator.clipboard.writeText(path); toast("Path copied. Paste it into File Explorer's address bar"); }
+  catch { toast(`Copy this path: ${path}`); }
+});
+
 document.getElementById("shuffleDownloadsBtn").addEventListener("click", async () => {
   const res = await fetch("/api/downloads");
   const data = await res.json();

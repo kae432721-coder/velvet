@@ -807,6 +807,38 @@ def delete_download(track_id: str):
     return {"status": "deleted", "id": track_id}
 
 
+def _reveal_in_file_manager(target: Path, select: bool = False):
+    """Open the folder (or highlight one file) in the computer's file manager."""
+    import platform
+    import subprocess
+    system = platform.system()
+    if system == "Windows":
+        if select:
+            subprocess.Popen(["explorer", f"/select,{target}"])
+        else:
+            os.startfile(str(target))  # type: ignore[attr-defined]
+    elif system == "Darwin":
+        subprocess.Popen(["open", "-R", str(target)] if select else ["open", str(target)])
+    else:
+        subprocess.Popen(["xdg-open", str(target.parent if select else target)])
+
+
+@app.post("/api/open-folder")
+def open_music_folder(track_id: Optional[str] = Query(None)):
+    """Show where downloads live. Only ever opens Velvet's music folder or a downloaded file's folder."""
+    target, select = MUSIC_DIR, False
+    if track_id:
+        local = get_local_file(track_id)
+        if not local:
+            raise HTTPException(status_code=404, detail="That song isn't downloaded")
+        target, select = local, True
+    try:
+        _reveal_in_file_manager(target, select)
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Couldn't open the file manager: {e}")
+    return {"status": "opened", "path": str(target)}
+
+
 @app.get("/api/downloads")
 def list_downloads():
     with sqlite3.connect(DB_PATH) as conn:
@@ -917,65 +949,99 @@ _home_cache: dict = {}
 _home_locks: dict = {}
 
 
-@app.get("/api/home")
-async def get_home(lang: str = Query("English")):
-    if lang not in HOME_LANGS:
-        lang = "English"
-    queries = {
-        "English": ("Top English Hits 2026", "New English Pop Releases", "Trending Global Songs"),
-        "Hindi": ("Top Hindi Hits 2026", "Bollywood Romantic Hits", "Trending Hindi Songs"),
-        "Punjabi": ("Top Punjabi Hits 2026", "Karan Aujla Diljit Hits", "Trending Punjabi Songs"),
-        "Haryanvi": ("Top Haryanvi Hits 2026", "New Haryanvi Songs", "Trending Haryanvi DJ Songs"),
-    }
-    hero_q, shelf1_q, shelf2_q = queries.get(lang, queries["English"])
+# Search query -> title shown on Home (sentence case), per language
+_HOME_QUERIES = {
+    "English": [("Top English Hits 2026", "English hits"), ("New English Pop Releases", "New English pop"),
+                ("Trending Global Songs", "Trending worldwide")],
+    "Hindi": [("Top Hindi Hits 2026", "Hindi hits"), ("Bollywood Romantic Hits", "Bollywood romance"),
+              ("Trending Hindi Songs", "Trending in Hindi")],
+    "Punjabi": [("Top Punjabi Hits 2026", "Punjabi hits"), ("Karan Aujla Diljit Hits", "Karan Aujla & Diljit"),
+                ("Trending Punjabi Songs", "Trending in Punjabi")],
+    "Haryanvi": [("Top Haryanvi Hits 2026", "Haryanvi hits"), ("New Haryanvi Songs", "New Haryanvi songs"),
+                 ("Trending Haryanvi DJ Songs", "Haryanvi DJ hits")],
+}
 
-    async def quick_ytm(q: str, limit: int = 10):
-        def _search():
-            for _ in range(2):
-                try:
-                    return type(ytm)().search(q, filter="songs", limit=limit)
-                except Exception:
-                    continue
-            return []
-        res = await asyncio.to_thread(_search)
-        out = []
-        for item in (res or [])[:limit]:
-            vid = item.get("videoId")
-            if not vid:
+
+async def _quick_ytm(q: str, limit: int = 10) -> list:
+    def _search():
+        for _ in range(2):
+            try:
+                return type(ytm)().search(q, filter="songs", limit=limit)
+            except Exception:
                 continue
-            thumbs = item.get("thumbnails", [])
-            out.append({
-                "id": f"ytm_{vid}",
-                "raw_id": vid,
-                "source": "ytm",
-                "title": item.get("title", "Unknown"),
-                "artist": join_artists(a["name"] for a in item.get("artists", [])),
-                "album": item.get("album", {}).get("name", "") if item.get("album") else "",
-                "duration": item.get("duration_seconds", 0) or 0,
-                "thumbnail": upscale_thumb(thumbs[-1]["url"] if thumbs else ""),
-                "downloaded": get_local_file(f"ytm_{vid}") is not None,
-            })
-        return out
+        return []
+    res = await asyncio.to_thread(_search)
+    out = []
+    for item in (res or [])[:limit]:
+        vid = item.get("videoId")
+        if not vid:
+            continue
+        thumbs = item.get("thumbnails", [])
+        out.append({
+            "id": f"ytm_{vid}",
+            "raw_id": vid,
+            "source": "ytm",
+            "title": item.get("title", "Unknown"),
+            "artist": join_artists(a["name"] for a in item.get("artists", [])),
+            "album": item.get("album", {}).get("name", "") if item.get("album") else "",
+            "duration": item.get("duration_seconds", 0) or 0,
+            "thumbnail": upscale_thumb(thumbs[-1]["url"] if thumbs else ""),
+            "downloaded": False,
+        })
+    return out
 
-    # Searching YouTube Music takes 3-7 s, so cache the results per language.
-    # The lock makes simultaneous requests share one search instead of running it several times.
+
+async def _lang_shelves(lang: str):
+    """(hero, shelf1, shelf2) for one language. Searching YouTube Music takes 3-7 s, so results are
+    cached per language; the lock makes simultaneous requests share one search."""
     lock = _home_locks.setdefault(lang, asyncio.Lock())
     async with lock:
         cached = _home_cache.get(lang)
         if cached and time.monotonic() - cached[0] < HOME_CACHE_TTL:
-            hero_tracks, shelf1, shelf2 = cached[1]
-        else:
-            hero_tracks, shelf1, shelf2 = await asyncio.gather(
-                quick_ytm(hero_q, 8),
-                quick_ytm(shelf1_q, 10),
-                quick_ytm(shelf2_q, 10),
-            )
-            if hero_tracks or shelf1 or shelf2:  # don't cache a failed (empty) search
-                _home_cache[lang] = (time.monotonic(), (hero_tracks, shelf1, shelf2))
+            return cached[1]
+        (hq, _), (q1, _), (q2, _) = _HOME_QUERIES[lang]
+        result = await asyncio.gather(_quick_ytm(hq, 8), _quick_ytm(q1, 10), _quick_ytm(q2, 10))
+        if any(result):  # don't cache a failed (empty) search
+            _home_cache[lang] = (time.monotonic(), tuple(result))
+        return tuple(result)
 
-    # "downloaded" can change after caching (user downloads/deletes), so refresh it each time
-    for t in (*hero_tracks, *shelf1, *shelf2):
-        t["downloaded"] = get_local_file(t["id"]) is not None
+
+def _interleave(lists, limit: int) -> list:
+    """Take songs round-robin from several lists (one per language), skipping duplicates."""
+    out, seen = [], set()
+    for i in range(max((len(l) for l in lists), default=0)):
+        for l in lists:
+            if i < len(l) and l[i]["id"] not in seen:
+                seen.add(l[i]["id"])
+                out.append(l[i])
+                if len(out) >= limit:
+                    return out
+    return out
+
+
+@app.get("/api/home")
+async def get_home(lang: str = Query("English")):
+    if lang != "All" and lang not in HOME_LANGS:
+        lang = "English"
+
+    if lang == "All":
+        # A real mix: the charts of all four languages, woven together
+        per_lang = await asyncio.gather(*(_lang_shelves(l) for l in HOME_LANGS))
+        hero_tracks = _interleave([r[0] for r in per_lang], 8)
+        shelf1 = _interleave([r[1] for r in per_lang], 12)
+        shelf2 = _interleave([r[2] for r in per_lang], 12)
+        titles = ("Top hits in every language", "New and popular", "Trending everywhere")
+        subtitle = "The most played songs in English, Hindi, Punjabi and Haryanvi right now"
+    else:
+        hero_tracks, shelf1, shelf2 = await _lang_shelves(lang)
+        titles = tuple(t for _, t in _HOME_QUERIES[lang])
+        subtitle = f"The most played {lang} songs right now"
+
+    # copies, so the "downloaded" flag (which changes over time) never leaks into the cache
+    hero_tracks, shelf1, shelf2 = (
+        [{**t, "downloaded": get_local_file(t["id"]) is not None} for t in group]
+        for group in (hero_tracks, shelf1, shelf2)
+    )
 
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -990,15 +1056,11 @@ async def get_home(lang: str = Query("English")):
 
     return {
         "lang": lang,
-        "hero": {
-            "title": f"{lang} Hits",
-            "subtitle": f"KICK BACK TO THE BEST NEW AND TRENDING {lang.upper()} TRACKS",
-            "tracks": hero_tracks,
-        },
+        "hero": {"title": titles[0], "subtitle": subtitle, "tracks": hero_tracks},
         "recent": recent,
         "shelves": [
-            {"title": shelf1_q, "tracks": shelf1},
-            {"title": shelf2_q, "tracks": shelf2},
+            {"title": titles[1], "tracks": shelf1},
+            {"title": titles[2], "tracks": shelf2},
         ],
     }
 

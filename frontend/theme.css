@@ -286,3 +286,45 @@ body.is-buffering .play-btn::after, body.is-buffering .fs-play::after { border-t
   body:not(.is-paused):not(.is-buffering) .stage-art-wrap::before { animation: none; }
   body.track-changed .velvet-sheen { animation: none; }
 }
+
+/* ---------- Settings: background colour cards show the real velvet ---------- */
+.preset-grid { grid-template-columns: repeat(auto-fill, minmax(180px, 1fr)) !important; gap: 12px; }
+.preset-card {
+  position: relative; overflow: hidden; min-height: 104px; padding: 14px; border-radius: 14px;
+  display: flex; flex-direction: column; justify-content: flex-end; gap: 2px;
+  border: 1px solid var(--border); cursor: pointer; transition: transform 0.15s, border-color 0.15s;
+}
+.preset-card::after { /* same folds as the app background, so the card is an honest preview */
+  content: ""; position: absolute; inset: -40%; transform: rotate(-16deg); filter: blur(10px); pointer-events: none;
+  background:
+    radial-gradient(40% 9% at 35% 35%, rgba(255, 226, 236, 0.12), transparent 70%),
+    radial-gradient(34% 8% at 60% 50%, rgba(0, 0, 0, 0.45), transparent 70%),
+    radial-gradient(44% 9% at 55% 66%, rgba(255, 226, 236, 0.08), transparent 70%);
+}
+.preset-card > * { position: relative; z-index: 1; }
+.preset-card:hover { transform: translateY(-2px); border-color: var(--border-hi); }
+.preset-card.active { border-color: var(--brass); box-shadow: 0 0 0 1px var(--brass); }
+.preset-card.active .preset-name::after { content: " ✓"; color: var(--brass-hi); }
+.preset-name { font-size: 0.95rem; font-weight: 700; font-stretch: 90%; }
+.preset-desc { font-size: 0.74rem; color: var(--ivory-2); }
+
+/* ---------- Downloads: where the files are ---------- */
+.dl-where {
+  display: flex; align-items: center; justify-content: space-between; gap: 18px; flex-wrap: wrap;
+  padding: 16px 18px; margin-bottom: 14px; border-radius: 16px;
+  background: linear-gradient(120deg, rgba(214, 174, 107, 0.10), rgba(20, 7, 13, 0.45));
+  border: 1px solid rgba(214, 174, 107, 0.28);
+}
+.dl-where-text { flex: 1 1 340px; min-width: 0; }
+.dl-where-title { font-weight: 700; font-size: 0.95rem; }
+.dl-where-path {
+  margin-top: 4px; font-family: var(--font-time); font-size: 0.8rem; color: var(--brass-hi);
+  overflow-wrap: anywhere; user-select: all;
+}
+.dl-where-help { margin-top: 8px; font-size: 0.8rem; line-height: 1.5; color: var(--ivory-2); max-width: 66ch; }
+.dl-where-actions { display: flex; gap: 8px; flex-shrink: 0; }
+
+/* subtitles now come from the server in proper sentence case (keeps "English", "Hindi" capitalised) */
+#heroSubtitle { text-transform: none !important; }
+#heroSubtitle::first-letter { text-transform: none !important; }
+.dl-scan-label { font-size: 0.8rem; color: var(--ivory-2); margin: 4px 2px 8px; }
