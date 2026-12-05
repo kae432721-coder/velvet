@@ -366,8 +366,56 @@ def list_downloads():
     return {"downloads": [dict(r) for r in rows if Path(r["filepath"]).exists()]}
 
 
+@app.get("/api/local_cover/{tid}")
+async def get_local_cover(tid: str):
+    from fastapi.responses import Response
+    from pathlib import Path
+    import sqlite3
+    db = DB_PATH
+    if db:
+        with sqlite3.connect(db) as c:
+            row = c.execute("SELECT filepath FROM downloads WHERE id = ?", (tid,)).fetchone()
+        if row and row[0] and Path(row[0]).exists():
+            try:
+                from mutagen import File as _MF; audio = _MF(row[0])
+                if audio and audio.tags:
+                    if "covr" in audio.tags and audio.tags["covr"]:
+                        cov = bytes(audio.tags["covr"][0])
+                        mime = "image/png" if cov[:8].startswith(b"\x89PNG") else "image/jpeg"
+                        return Response(content=cov, media_type=mime)
+                    for k, v in audio.tags.items():
+                        if k.startswith("APIC"):
+                            return Response(content=v.data, media_type=v.mime or "image/jpeg")
+            except Exception:
+                pass
+    return Response(status_code=404)
+
+
 @app.get("/api/lyrics")
 async def get_lyrics(title: str, artist: str = ""):
+    try:
+        from pathlib import Path
+        import sqlite3
+        db = DB_PATH
+        if db:
+            with sqlite3.connect(db) as c:
+                row = c.execute("SELECT filepath FROM downloads WHERE lower(title) = lower(?) AND filepath IS NOT NULL LIMIT 1", (title,)).fetchone()
+            if row and row[0] and Path(row[0]).exists():
+                from mutagen import File as _MF; audio = _MF(row[0])
+                if audio and audio.tags:
+                    raw = None
+                    if "\xa9lyr" in audio.tags and audio.tags["\xa9lyr"]:
+                        raw = str(audio.tags["\xa9lyr"][0])
+                    else:
+                        for k, v in audio.tags.items():
+                            if k.startswith("USLT"):
+                                raw = str(v.text)
+                                break
+                    if raw:
+                        synced = "[" in raw and "]" in raw
+                        return {"synced": synced, "lyrics": raw if synced else "", "plain": raw}
+    except Exception:
+        pass
     try:
         async with httpx.AsyncClient(timeout=8) as client:
             r = await client.get(
@@ -616,10 +664,10 @@ def scan_local_folder(payload: dict):
                 pass
 
             conn.execute(
-                """INSERT OR IGNORE INTO downloads
+                """INSERT OR REPLACE INTO downloads
                    (id, source, title, artist, album, duration, thumbnail, filepath)
                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
-                (tid, "local", title, artist, album, duration, "", str(file_path)),
+                (tid, "local", title, artist, album, duration, f"/api/local_cover/{tid}", str(file_path)),
             )
             added += 1
 
