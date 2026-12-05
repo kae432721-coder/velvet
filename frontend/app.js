@@ -425,6 +425,17 @@ async function playTrack(track) {
   loadLyrics(track);
   if (typeof syncPipTrack === "function") syncPipTrack();
   fetch("/api/history", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(track) });
+  // Once this track is playing, ask the server to get the next one ready so skipping is instant
+  clearTimeout(prefetchTimer);
+  prefetchTimer = setTimeout(prefetchNextTrack, 3000);
+}
+
+let prefetchTimer;
+function prefetchNextTrack() {
+  if (state.shuffle || state.repeat === "one") return; // next track isn't predictable
+  const next = state.queue[state.currentIndex + 1];
+  if (!next || next.downloaded || String(next.id).startsWith("local_")) return;
+  fetch(`/api/prefetch/${encodeURIComponent(next.id)}`, { method: "POST" }).catch(() => {});
 }
 
 async function fetchAutoplayNext() {

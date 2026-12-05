@@ -50,3 +50,11 @@ python cli.py
 - `Ctrl + K` — Quick Search Modal
 - `Left / Right` — Seek -5s / +5s
 - `M` — Mute / Unmute
+
+## Testing & performance
+
+```bash
+pip install -r requirements.txt -r requirements-dev.txt
+python -m pytest -q          # offline backend tests (fake YouTube/lyrics, temporary database)
+python tools/bench.py        # timings against your running server (start Velvet first)
+```

@@ -23,8 +23,9 @@ except Exception:
 
 APP_DIR = Path(__file__).resolve().parent.parent
 FRONTEND_DIR = APP_DIR / "frontend"
-MUSIC_DIR = Path.home() / "Music" / "Velvet"
-DB_PATH = APP_DIR / "velvet.db"
+# Both can be overridden with environment variables (the test suite uses a temporary folder)
+MUSIC_DIR = Path(os.environ.get("VELVET_MUSIC_DIR") or Path.home() / "Music" / "Velvet")
+DB_PATH = Path(os.environ.get("VELVET_DB") or APP_DIR / "velvet.db")
 
 MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -58,8 +59,67 @@ async def block_cross_site_writes(request: Request, call_next):
 ytm = YTMusic()
 
 
+class TTLCache:
+    """Tiny in-memory cache with per-entry expiry (no extra dependency)."""
+
+    def __init__(self, ttl: float, maxsize: int = 500):
+        self.ttl, self.maxsize, self._d = ttl, maxsize, {}
+
+    def get(self, key):
+        item = self._d.get(key)
+        if item is None:
+            return None
+        expires, value = item
+        if time.monotonic() > expires:
+            self._d.pop(key, None)
+            return None
+        return value
+
+    def set(self, key, value, ttl: Optional[float] = None):
+        if key not in self._d and len(self._d) >= self.maxsize:
+            # make room by dropping the entry that expires soonest
+            self._d.pop(min(self._d, key=lambda k: self._d[k][0]), None)
+        self._d[key] = (time.monotonic() + (self.ttl if ttl is None else ttl), value)
+
+    def pop(self, key):
+        self._d.pop(key, None)
+
+    def clear(self):
+        self._d.clear()
+
+
+# One shared HTTP client: reuses TCP/TLS connections instead of a fresh handshake per request.
+_http_client: Optional[httpx.AsyncClient] = None
+
+
+def http() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            follow_redirects=True,
+            timeout=httpx.Timeout(connect=15.0, read=60.0, write=30.0, pool=15.0),
+            limits=httpx.Limits(max_connections=50, max_keepalive_connections=20),
+        )
+    return _http_client
+
+
+@app.on_event("shutdown")
+async def _close_http_client():
+    if _http_client is not None:
+        await _http_client.aclose()
+
+
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS lyrics_cache (
+                key TEXT PRIMARY KEY,
+                synced INTEGER,
+                lyrics TEXT,
+                plain TEXT,
+                fetched_at REAL
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS downloads (
                 id TEXT PRIMARY KEY,
@@ -169,9 +229,25 @@ async def search(
     source: str = Query("both", pattern="^(both|saavn|ytm)$"),
     limit: int = Query(15, ge=1, le=30),
 ):
-    results = []
+    cache_key = (q.strip().lower(), source, limit)
+    cached = _search_cache.get(cache_key)
+    if cached is None:
+        cached = await _run_search(q, source, limit)
+        if cached:  # don't remember an empty/failed search
+            _search_cache.set(cache_key, cached)
+    # "downloaded" can change at any time, so it is never served from the cache
+    results = [{**t, "downloaded": get_local_file(t["id"]) is not None} for t in cached]
+    return {"query": q, "count": len(results), "results": results}
 
-    if source in ("both", "saavn") and HAS_SAAVN:
+
+_search_cache = TTLCache(ttl=10 * 60, maxsize=300)
+
+
+async def _run_search(q: str, source: str, limit: int) -> list:
+    async def saavn_part():
+        results = []
+        if source not in ("both", "saavn") or not HAS_SAAVN:
+            return results
         try:
             async with JioSaavnClient() as client:
                 songs = await client.search_songs(q, limit=limit)
@@ -188,12 +264,15 @@ async def search(
                         "album": s.get("album", {}).get("name", "") if isinstance(s.get("album"), dict) else str(s.get("album", "")),
                         "duration": int(s.get("duration", 0) or 0),
                         "thumbnail": s.get("image")[-1]["url"] if isinstance(s.get("image"), list) and s.get("image") else str(s.get("image", "")),
-                        "downloaded": get_local_file(f"saavn_{sid}") is not None,
                     })
         except Exception as e:
             print(f"[Saavn search error]: {e}")
+        return results
 
-    if source in ("both", "ytm"):
+    async def ytm_part():
+        results = []
+        if source not in ("both", "ytm"):
+            return results
         try:
             yt_res = await asyncio.to_thread(ytm.search, q, filter="songs", limit=limit)
             for item in yt_res or []:
@@ -212,12 +291,16 @@ async def search(
                     "album": item.get("album", {}).get("name", "") if item.get("album") else "",
                     "duration": item.get("duration_seconds", 0) or 0,
                     "thumbnail": thumb,
-                    "downloaded": get_local_file(f"ytm_{vid}") is not None,
                 })
         except Exception as e:
             print(f"[YTM search error]: {e}")
+        return results
 
-    return {"query": q, "count": len(results), "results": results}
+    saavn_results, ytm_results = await asyncio.gather(saavn_part(), ytm_part())
+    return saavn_results + ytm_results
+
+
+_preferred_client = None
 
 
 async def resolve_stream_url(track_id: str) -> str:
@@ -237,7 +320,12 @@ async def resolve_stream_url(track_id: str) -> str:
         vid = track_id.replace("ytm_", "", 1)
 
         def extract():
+            global _preferred_client
             clients = [None, ["mweb"], ["android_vr"]]
+            # Try whichever client worked last time first; failed attempts cost several seconds each
+            if _preferred_client in clients:
+                clients.remove(_preferred_client)
+                clients.insert(0, _preferred_client)
             last_err = None
             for client in clients:
                 ydl_opts = {
@@ -261,6 +349,7 @@ async def resolve_stream_url(track_id: str) -> str:
                         with httpx.Client(follow_redirects=True, timeout=6.0) as probe:
                             pr = probe.get(url, headers=test_hdrs)
                             if pr.status_code in (200, 206):
+                                _preferred_client = client
                                 if not hasattr(resolve_stream_url, "headers"):
                                     resolve_stream_url.headers = {}
                                 resolve_stream_url.headers[url] = hdrs
@@ -275,21 +364,79 @@ async def resolve_stream_url(track_id: str) -> str:
     raise HTTPException(status_code=404, detail="Unable to resolve stream URL")
 
 
+# Resolving a YouTube stream with yt-dlp takes 5-15 s. Before this cache it ran on EVERY request,
+# including each Range request the browser sends when you seek. Resolved URLs stay valid for hours.
+_stream_cache = TTLCache(ttl=30 * 60, maxsize=300)
+_resolve_locks: dict = {}
+_background_tasks: set = set()
+
+
+def _stream_url_ttl(url: str) -> float:
+    """googlevideo URLs carry expire=<unix time>; keep them until 5 min before that (max 5 h)."""
+    m = re.search(r"[?&]expire=(\d+)", url)
+    if m:
+        return max(60.0, min(int(m.group(1)) - time.time() - 300, 5 * 3600))
+    return 30 * 60
+
+
+async def get_stream_source(track_id: str, force: bool = False):
+    """Return (url, headers) for a track, resolving at most once even if several requests arrive together."""
+    if not force:
+        hit = _stream_cache.get(track_id)
+        if hit:
+            return hit
+    lock = _resolve_locks.setdefault(track_id, asyncio.Lock())
+    async with lock:
+        if not force:
+            hit = _stream_cache.get(track_id)
+            if hit:  # another request resolved it while we waited
+                return hit
+        url = await resolve_stream_url(track_id)
+        stash = getattr(resolve_stream_url, "headers", {})
+        headers = dict(stash.pop(url, None) or {"User-Agent": "Mozilla/5.0"})
+        _stream_cache.set(track_id, (url, headers), ttl=_stream_url_ttl(url))
+    _resolve_locks.pop(track_id, None)
+    return url, headers
+
+
+@app.post("/api/prefetch/{track_id}")
+async def prefetch_stream(track_id: str):
+    """Resolve the next track's stream in the background so skipping to it starts instantly."""
+    if get_local_file(track_id) or _stream_cache.get(track_id):
+        return {"status": "ready"}
+
+    async def _run():
+        try:
+            await get_stream_source(track_id)
+        except Exception as e:
+            print(f"[prefetch] {track_id}: {e}")
+
+    task = asyncio.create_task(_run())
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
+    return {"status": "queued"}
+
+
 @app.get("/api/stream/{track_id}")
 async def stream_track(track_id: str, request: Request):
     local_path = get_local_file(track_id)
     if local_path:
         return FileResponse(local_path, headers={"Cache-Control": "no-store"})
 
-    url = await resolve_stream_url(track_id)
-    headers = dict(getattr(resolve_stream_url, "headers", {}).get(url, {"User-Agent": "Mozilla/5.0"}))
-    if "range" in request.headers:
-        headers["Range"] = request.headers["range"]
+    client = http()
 
-    timeout = httpx.Timeout(connect=15.0, read=None, write=None, pool=15.0)
-    client = httpx.AsyncClient(follow_redirects=True, timeout=timeout)
-    req = client.build_request("GET", url, headers=headers)
-    r = await client.send(req, stream=True)
+    async def open_upstream(force: bool = False):
+        url, base_headers = await get_stream_source(track_id, force=force)
+        headers = dict(base_headers)
+        if "range" in request.headers:
+            headers["Range"] = request.headers["range"]
+        return await client.send(client.build_request("GET", url, headers=headers), stream=True)
+
+    r = await open_upstream()
+    if r.status_code in (403, 410):  # cached URL expired or was revoked: resolve again once
+        await r.aclose()
+        _stream_cache.pop(track_id)
+        r = await open_upstream(force=True)
 
     resp_headers = {
         "Accept-Ranges": "bytes",
@@ -305,8 +452,7 @@ async def stream_track(track_id: str, request: Request):
             async for chunk in r.aiter_bytes(chunk_size=65536):
                 yield chunk
         finally:
-            await r.aclose()
-            await client.aclose()
+            await r.aclose()  # the shared client stays open for the next request
 
     return StreamingResponse(iter_stream(), status_code=r.status_code, headers=resp_headers)
 
@@ -456,27 +602,44 @@ async def get_lyrics(title: str, artist: str = ""):
                         return {"synced": synced, "lyrics": raw if synced else "", "plain": raw}
     except Exception:
         pass
+
+    # Lyrics don't change, so keep lrclib answers in SQLite. "Not found" is retried after a day.
+    key = f"{title.strip().lower()}|{artist.strip().lower()}"
+    with sqlite3.connect(DB_PATH) as conn:
+        row = conn.execute("SELECT synced, lyrics, plain, fetched_at FROM lyrics_cache WHERE key = ?", (key,)).fetchone()
+    if row and (row[1] or row[2] or time.time() - row[3] < LYRICS_MISS_TTL):
+        return {"synced": bool(row[0]), "lyrics": row[1] or "", "plain": row[2] or ""}
+
+    result = None  # None = request failed (don't cache); dict = real answer, even if empty
     try:
-        async with httpx.AsyncClient(timeout=8) as client:
-            r = await client.get(
-                "https://lrclib.net/api/search",
-                params={"track_name": title, "artist_name": artist},
-                headers={"User-Agent": "VelvetLocalPlayer/1.0"},
-            )
-            if r.status_code == 200:
-                items = r.json()
-                for item in items:
-                    if item.get("syncedLyrics"):
-                        return {
-                            "synced": True,
-                            "lyrics": item["syncedLyrics"],
-                            "plain": item.get("plainLyrics", ""),
-                        }
-                if items and items[0].get("plainLyrics"):
-                    return {"synced": False, "lyrics": "", "plain": items[0]["plainLyrics"]}
+        r = await http().get(
+            "https://lrclib.net/api/search",
+            params={"track_name": title, "artist_name": artist},
+            headers={"User-Agent": "VelvetLocalPlayer/1.0"},
+            timeout=8,
+        )
+        if r.status_code == 200:
+            items = r.json()
+            result = {"synced": False, "lyrics": "", "plain": ""}
+            synced_item = next((i for i in items if i.get("syncedLyrics")), None)
+            if synced_item:
+                result = {"synced": True, "lyrics": synced_item["syncedLyrics"], "plain": synced_item.get("plainLyrics") or ""}
+            elif items and items[0].get("plainLyrics"):
+                result = {"synced": False, "lyrics": "", "plain": items[0]["plainLyrics"]}
     except Exception:
         pass
-    return {"synced": False, "lyrics": "", "plain": ""}
+
+    if result is None:
+        return {"synced": False, "lyrics": "", "plain": ""}
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO lyrics_cache (key, synced, lyrics, plain, fetched_at) VALUES (?, ?, ?, ?, ?)",
+            (key, int(result["synced"]), result["lyrics"], result["plain"], time.time()),
+        )
+    return result
+
+
+LYRICS_MISS_TTL = 24 * 3600
 
 
 HOME_LANGS = ("English", "Hindi", "Punjabi", "Haryanvi")
