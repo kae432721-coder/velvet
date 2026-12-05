@@ -212,6 +212,7 @@ function renderCardRow(container, tracks) {
   tracks.forEach((t, idx) => {
     const card = document.createElement("div");
     card.className = "track-card";
+    card.dataset.trackId = t.id;
     card.innerHTML = `
       <div class="card-img-wrap">
         <img src="${esc(artFor(t))}" alt="" loading="lazy" />
@@ -246,10 +247,12 @@ function renderTrackList(container, tracks) {
   tracks.forEach((t, idx) => {
     const row = document.createElement("div");
     row.className = "track-row";
+    row.dataset.trackId = t.id;
     row.innerHTML = `
       <img src="${esc(artFor(t))}" alt="" />
       <div class="row-meta"><div class="row-title">${esc(t.title)}</div><div class="row-artist">${esc(t.artist)}</div></div>
       <div class="row-actions">
+        <button class="icon-btn like-row-btn ${state.favorites.has(t.id) ? "liked" : ""}" data-tip="${state.favorites.has(t.id) ? "Remove from Liked Songs" : "Add to Liked Songs"}"><i data-lucide="heart"></i></button>
         <button class="icon-btn next-row-btn" data-tip="Play Next"><i data-lucide="list-start"></i></button>
         <button class="icon-btn queue-row-btn" data-tip="Add to Queue"><i data-lucide="list-plus"></i></button>
         <button class="icon-btn pl-row-btn" data-tip="Add to Playlist"><i data-lucide="plus"></i></button>
@@ -259,6 +262,7 @@ function renderTrackList(container, tracks) {
     row.addEventListener("click", (e) => { if (!e.target.closest(".row-actions")) playFromList(tracks, idx); });
     makeKeyboardPlayable(row, `${t.title} by ${t.artist}`);
     attachHoverPrefetch(row, t);
+    row.querySelector(".like-row-btn").addEventListener("click", (e) => { e.stopPropagation(); toggleFavoriteFor(t); });
     row.querySelector(".next-row-btn").addEventListener("click", (e) => { e.stopPropagation(); playNext(t); });
     row.querySelector(".queue-row-btn").addEventListener("click", (e) => { e.stopPropagation(); addToQueue(t); });
     row.querySelector(".pl-row-btn").addEventListener("click", (e) => { e.stopPropagation(); openPlaylistModal(t); });
@@ -698,6 +702,8 @@ document.querySelectorAll(".fs-mode-btn").forEach(btn => btn.addEventListener("c
 // Downloads, Favorites, Queue, Search
 async function downloadTrack(track, btnEl) {
   if (btnEl) btnEl.style.opacity = "0.4";
+  const notify = typeof toast === "function" ? toast : () => {};
+  notify(`Downloading "${track.title}"…`);
   const params = new URLSearchParams({ title: track.title, artist: track.artist, album: track.album || "", duration: track.duration || 0, thumbnail: track.thumbnail || "" });
   try {
     const res = await fetch(`/api/download/${encodeURIComponent(track.id)}?${params}`, { method: "POST" });
@@ -707,6 +713,7 @@ async function downloadTrack(track, btnEl) {
       btnEl.innerHTML = `<i data-lucide="check" style="width:15px;height:15px"></i>`;
       lucide.createIcons();
     }
+    notify(`Downloaded "${track.title}" — it now plays instantly, even offline`);
     // Also trigger browser download so it saves to Windows Downloads
     const a = document.createElement("a");
     a.href = `/api/download-file/${encodeURIComponent(track.id)}`;
@@ -716,7 +723,7 @@ async function downloadTrack(track, btnEl) {
     a.remove();
   } catch (err) {
     if (btnEl) btnEl.style.opacity = "1";
-    alert("Download failed: " + err.message);
+    notify(`Download failed: ${err.message}`, { type: "error" });
   }
 }
 document.getElementById("barDownloadBtn").addEventListener("click", () => { if (state.currentTrack) downloadTrack(state.currentTrack, document.getElementById("barDownloadBtn")); });
@@ -740,7 +747,7 @@ async function loadDownloads() {
     row.addEventListener("click", (e) => { if (!e.target.closest(".del-dl-btn")) playFromList(tracks, idx); });
     row.querySelector(".del-dl-btn").addEventListener("click", async (e) => {
       e.stopPropagation();
-      if (!confirm(`Delete "${t.title}" from your computer? This can't be undone.`)) return;
+      if (!(await confirmDialog(`Delete "${t.title}" from your computer?`, "This removes the audio file and can't be undone.", "Delete file"))) return;
       await fetch(`/api/downloads/${encodeURIComponent(t.id)}`, { method: "DELETE" });
       loadDownloads();
     });
@@ -764,12 +771,28 @@ function updateFavIcon() {
   const active = state.currentTrack && state.favorites.has(state.currentTrack.id);
   document.querySelectorAll(".fav-btn").forEach(b => b.classList.toggle("active", !!active));
 }
+async function toggleFavoriteFor(track) {
+  if (!track) return;
+  const res = await fetch("/api/favorites/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(track) });
+  const data = await res.json();
+  data.favorited ? state.favorites.add(track.id) : state.favorites.delete(track.id);
+  updateFavIcon();
+  document.querySelectorAll(`.track-row[data-track-id="${CSS.escape(track.id)}"] .like-row-btn`).forEach(b => {
+    b.classList.toggle("liked", data.favorited);
+    b.dataset.tip = data.favorited ? "Remove from Liked Songs" : "Add to Liked Songs";
+    b.setAttribute("aria-label", b.dataset.tip);
+  });
+  // unliking inside Liked Songs removes the row
+  if (!data.favorited && document.getElementById("view-library")?.classList.contains("active")) {
+    document.querySelector(`#libraryList .track-row[data-track-id="${CSS.escape(track.id)}"]`)?.remove();
+  }
+  document.dispatchEvent(new CustomEvent("velvet:favorite", { detail: { track, favorited: data.favorited } }));
+  return data.favorited;
+}
+
 async function toggleFavorite() {
   if (!state.currentTrack) return;
-  const res = await fetch("/api/favorites/toggle", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(state.currentTrack) });
-  const data = await res.json();
-  data.favorited ? state.favorites.add(state.currentTrack.id) : state.favorites.delete(state.currentTrack.id);
-  updateFavIcon();
+  return toggleFavoriteFor(state.currentTrack);
 }
 document.querySelectorAll(".fav-btn").forEach(b => b.addEventListener("click", toggleFavorite));
 
@@ -882,12 +905,15 @@ function renderQueue() {
   state.queue.forEach((t, idx) => {
     const row = document.createElement("div");
     row.className = "track-row";
-    if (idx === state.currentIndex) row.style.borderColor = "var(--accent)";
+    const isCurrent = idx === state.currentIndex;
+    if (isCurrent) row.classList.add("is-current");
+    row.dataset.trackId = t.id;
     row.innerHTML = `
       <img src="${esc(artFor(t))}" alt="" />
-      <div class="row-meta"><div class="row-title">${esc(t.title)}</div><div class="row-artist">${esc(t.artist)}</div></div>
+      <div class="row-meta">${isCurrent ? `<div class="q-now">Now playing</div>` : ""}<div class="row-title">${esc(t.title)}</div><div class="row-artist">${esc(t.artist)}</div></div>
       <div class="row-actions">
-        <button class="icon-btn q-up" data-tip="Move Up"><i data-lucide="chevron-up" style="width:15px;height:15px"></i></button>
+        <button class="icon-btn q-up" data-tip="Move Up" ${idx === 0 ? "disabled" : ""}><i data-lucide="chevron-up" style="width:15px;height:15px"></i></button>
+        <button class="icon-btn q-down" data-tip="Move Down" ${idx === state.queue.length - 1 ? "disabled" : ""}><i data-lucide="chevron-down" style="width:15px;height:15px"></i></button>
         <button class="icon-btn q-rm" data-tip="Remove"><i data-lucide="x" style="width:15px;height:15px"></i></button>
       </div>
     `;
@@ -903,6 +929,14 @@ function renderQueue() {
       [state.queue[idx - 1], state.queue[idx]] = [state.queue[idx], state.queue[idx - 1]];
       if (state.currentIndex === idx) state.currentIndex--;
       else if (state.currentIndex === idx - 1) state.currentIndex++;
+      renderQueue();
+    });
+    row.querySelector(".q-down").addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (idx >= state.queue.length - 1) return;
+      [state.queue[idx + 1], state.queue[idx]] = [state.queue[idx], state.queue[idx + 1]];
+      if (state.currentIndex === idx) state.currentIndex++;
+      else if (state.currentIndex === idx + 1) state.currentIndex--;
       renderQueue();
     });
     row.querySelector(".q-rm").addEventListener("click", (e) => {
@@ -932,7 +966,7 @@ document.querySelectorAll("#libSubTabs .pill").forEach(btn => {
 });
 
 document.getElementById("newPlaylistBtn").addEventListener("click", async () => {
-  const name = prompt("Enter playlist name:");
+  const name = await askText("New playlist", "Playlist name", "Create");
   if (!name || !name.trim()) return;
   await fetch("/api/playlists", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name: name.trim() }) });
   loadPlaylists();
@@ -965,6 +999,7 @@ function openPlaylistView(pl) {
   renderTrackList(document.getElementById("activePlaylistTracks"), pl.tracks);
   document.getElementById("playPlaylistBtn").onclick = () => { if (pl.tracks.length) playFromList(pl.tracks, 0); };
   document.getElementById("deletePlaylistBtn").onclick = async () => {
+    if (!(await confirmDialog(`Delete the playlist "${pl.name}"?`, "The songs stay in your library.", "Delete playlist"))) return;
     await fetch(`/api/playlists/${pl.id}`, { method: "DELETE" });
     activePlaylistId = null;
     document.getElementById("activePlaylistView").classList.add("hidden");
@@ -991,6 +1026,7 @@ async function openPlaylistModal(track) {
     row.addEventListener("click", async () => {
       await fetch(`/api/playlists/${pl.id}/tracks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(pendingTrackForPl) });
       plModal.classList.add("hidden");
+      if (typeof toast === "function") toast(`Added to "${pl.name}"`);
     });
     list.appendChild(row);
   });
@@ -1004,6 +1040,7 @@ document.getElementById("quickPlCreateBtn").addEventListener("click", async () =
   if (pendingTrackForPl) {
     await fetch(`/api/playlists/${pl.id}/tracks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(pendingTrackForPl) });
   }
+  if (typeof toast === "function") toast(`Created "${input.value.trim()}"${pendingTrackForPl ? " and added the song" : ""}`);
   input.value = "";
   plModal.classList.add("hidden");
 });
@@ -1563,6 +1600,7 @@ async function loadMadeForYou() {
       tracks.forEach((t, idx) => {
         const row = document.createElement("div");
         row.className = "v-recent-row";
+        row.dataset.trackId = t.id;
         row.innerHTML = `
           <span class="v-r-num">${String(idx + 1).padStart(2, "0")}</span>
           <img class="v-r-art" src="${esc(artFor(t))}" alt="" loading="lazy" />
