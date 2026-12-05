@@ -3,13 +3,16 @@
 A self-hosted, local-first music streaming, downloading, and library web app with a pitch-black UI, dual-engine audio backend, Web Audio studio, and terminal CLI (`vcli`).
 
 ## Features
-- **Dual Audio Engine:** Fast 320kbps streaming via JioSaavn with YouTube Music (`ytmusicapi` + `yt-dlp`) fallback.
-- **Offline Downloads & Local Scanner:** Save tracks locally as `.m4a` with embedded metadata/thumbnails, or index existing `.mp3`/`.m4a`/`.flac` folders.
-- **Dual Fullscreen Modes:** Synchronized `.lrc` lyrics (with Devanagari support) and Focus Mode with a real-time Web Audio frequency visualizer.
-- **OKLCH Gradient Studio:** 10 dark-mode presets, custom gradient builder, and real-time dominant album-art color extraction.
-- **Audio Studio:** 5-band equalizer with presets, Slowed + Reverb toggle, adjustable crossfade (0–6s), and Sleep Timer.
-- **Library & Queue:** Custom SQLite playlists, Play Next / Queue reordering, Liked Songs, and local Listening Stats.
-- **Terminal Client (`vcli`):** Search, stream via `ffplay`, and download tracks directly from the command line.
+- **Streaming:** YouTube Music (`ytmusicapi` + `yt-dlp`) with JioSaavn as an extra source. Stream links are cached, the next song in the queue is prepared while the current one plays, and likely songs (top of Home and search, hovered tracks) are prepared in the background.
+- **Made for you & endless listening:** a personal mix built from YouTube Music's recommendations for the songs you play most and like. When Up next is about to run out, similar songs are added automatically (the ∞ button turns this off). Start a radio from any song with the radio button.
+- **Home in four languages:** English, Hindi, Punjabi and Haryanvi charts, or **All** for a mix of all four.
+- **Artists, albums and search filters:** search songs, artists or albums; open artist and album pages; click an artist's name in the player.
+- **Downloads:** save songs as `.m4a` files with title, artist and cover art embedded, in `~/Music/Velvet`. Open the folder or show a song in File Explorer from the Downloads page. Optionally download liked songs automatically in the background. Scan folders to add music already on your computer.
+- **Playlists:** create, rename, reorder, remove songs (with undo), or import a YouTube / YouTube Music playlist from its link.
+- **Lyrics:** synced lyrics from lrclib, with YouTube Music as a second source (good for Indian songs). Fullscreen lyrics and a focus mode with a visualizer.
+- **Look & sound:** crushed-velvet theme with 10 background colours (or colours from the album art), a custom gradient builder, 5-band equalizer, slowed + reverb, crossfade and sleep timer.
+- **Phone mode (optional):** start with `Start-Velvet-Phone.bat` (or `./start.sh phone`) to use Velvet from devices on your Wi-Fi. Phones log in with a password you set in Settings; computer-only actions stay on the computer.
+- **Terminal client (`vcli`):** search, stream via `ffplay`, and download from the command line.
 
 ## Prerequisites
 - Python 3.10+
@@ -37,7 +40,7 @@ python -m venv venv
 .\venv\Scripts\Activate.ps1
 pip install -r requirements.txt
 ```
-Double-click `Start-Velvet.bat` to launch the server silently and open Velvet in a standalone Edge app window.
+Double-click `Start-Velvet.bat` to start the server (in a minimised window) and open Velvet in an Edge app window. If the server can't start, the window shows why; details are also written to `velvet.log`. Use `Start-Velvet-Phone.bat` instead to allow phones on your Wi-Fi.
 
 ## Terminal CLI (`vcli`)
 ```bash
@@ -58,3 +61,10 @@ pip install -r requirements.txt -r requirements-dev.txt
 python -m pytest -q          # offline backend tests (fake YouTube/lyrics, temporary database)
 python tools/bench.py        # timings against your running server (start Velvet first)
 ```
+
+Tests also run automatically on GitHub for every push (see `.github/workflows/tests.yml`).
+
+## Privacy & security
+- Velvet listens only on `127.0.0.1` unless you start it in phone mode, and refuses requests addressed to other host names (protects against DNS-rebinding attacks from websites).
+- Other websites can't call Velvet's API or change your library (origin checks), and the image proxy only loads album art from music services.
+- In phone mode, passwords are stored hashed (PBKDF2), sessions use HttpOnly cookies, and repeated wrong passwords are blocked for 10 minutes.

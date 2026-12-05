@@ -74,6 +74,102 @@ async def block_cross_site_writes(request: Request, call_next):
             return Response(status_code=403, content="Cross-site request blocked")
     return await call_next(request)
 
+# =====================================================================
+# Phone mode: use Velvet from other devices on your Wi-Fi, with a password.
+# Off unless Velvet is started in phone mode (Start-Velvet-Phone.bat sets VELVET_LAN=1).
+# =====================================================================
+LAN_MODE = os.environ.get("VELVET_LAN") == "1"
+PORT = int(os.environ.get("VELVET_PORT", "8000"))
+SESSION_COOKIE = "velvet_session"
+SESSION_DAYS = 30
+_login_failures: dict = {}   # ip -> [timestamps of failed logins]
+
+
+def _lan_addresses() -> list:
+    """This computer's addresses on the local network (what you type on your phone)."""
+    import socket
+    found = set()
+    try:
+        s_ = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s_.connect(("8.8.8.8", 80))  # picks the Wi-Fi interface; no packet is actually sent
+        found.add(s_.getsockname()[0])
+        s_.close()
+    except OSError:
+        pass
+    try:
+        found.update(socket.gethostbyname_ex(socket.gethostname())[2])
+    except OSError:
+        pass
+    return sorted(a for a in found if not a.startswith("127."))
+
+
+LAN_ADDRESSES = _lan_addresses() if LAN_MODE else []
+if LAN_MODE:
+    ALLOWED_HOSTS.update(LAN_ADDRESSES)
+    ALLOWED_ORIGINS.extend(f"http://{a}:{PORT}" for a in LAN_ADDRESSES)
+
+
+def _is_local_client(request: Request) -> bool:
+    host = request.client.host if request.client else ""
+    return host in ("127.0.0.1", "::1", "localhost") or host.startswith("127.")
+
+
+def _hash_password(password: str, salt: Optional[bytes] = None) -> str:
+    salt = salt or os.urandom(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode(), salt, 300_000)
+    return f"pbkdf2$300000${salt.hex()}${digest.hex()}"
+
+
+def _check_password(password: str, stored: str) -> bool:
+    import hmac
+    try:
+        _, iterations, salt_hex, digest_hex = stored.split("$")
+        digest = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), int(iterations))
+        return hmac.compare_digest(digest.hex(), digest_hex)
+    except (ValueError, AttributeError):
+        return False
+
+
+def _sessions_table(conn):
+    conn.execute("CREATE TABLE IF NOT EXISTS lan_sessions (token_hash TEXT PRIMARY KEY, device TEXT, created REAL, last_seen REAL)")
+
+
+def _session_valid(token: str) -> bool:
+    if not token:
+        return False
+    th = hashlib.sha256(token.encode()).hexdigest()
+    with sqlite3.connect(DB_PATH) as conn:
+        _sessions_table(conn)
+        row = conn.execute("SELECT created FROM lan_sessions WHERE token_hash = ?", (th,)).fetchone()
+        if not row or time.time() - row[0] > SESSION_DAYS * 86400:
+            return False
+        conn.execute("UPDATE lan_sessions SET last_seen = ? WHERE token_hash = ?", (time.time(), th))
+    return True
+
+
+# Endpoints a phone may reach before logging in
+_PUBLIC_PATHS = {"/login.html", "/api/login", "/favicon.ico"}
+# Endpoints that only make sense on (or must only be used from) the computer running Velvet
+_LOCAL_ONLY_PATHS = {"/api/lan/password", "/api/lan/sessions", "/api/open-folder", "/api/scan-local"}
+
+
+@app.middleware("http")
+async def phone_mode_guard(request: Request, call_next):
+    if _is_local_client(request):
+        return await call_next(request)
+    path = request.url.path
+    if not LAN_MODE:  # not in phone mode: only this computer may use Velvet
+        return Response(status_code=403, content="Velvet only accepts connections from this computer")
+    if path in _LOCAL_ONLY_PATHS:
+        return Response(status_code=403, content="This can only be done on the computer running Velvet")
+    if path in _PUBLIC_PATHS or _session_valid(request.cookies.get(SESSION_COOKIE, "")):
+        return await call_next(request)
+    if path.startswith("/api/"):
+        return Response(status_code=401, content='{"detail":"Log in first"}', media_type="application/json")
+    from fastapi.responses import RedirectResponse
+    return RedirectResponse("/login.html", status_code=302)
+
+
 ytm = YTMusic()
 _yt_local = threading.local()
 
@@ -1175,6 +1271,80 @@ async def set_auto_download(payload: dict):
     else:
         _auto_dl_queue.clear()
     return auto_download_status()
+
+
+# ---------- phone mode endpoints ----------
+@app.get("/api/lan")
+def lan_status(request: Request):
+    local = _is_local_client(request)
+    info = {"enabled": LAN_MODE, "on_this_computer": local,
+            "has_password": bool(_get_setting("lan_password_hash"))}
+    if local:
+        info["addresses"] = [f"http://{a}:{PORT}" for a in LAN_ADDRESSES]
+        with sqlite3.connect(DB_PATH) as conn:
+            _sessions_table(conn)
+            info["signed_in_devices"] = conn.execute(
+                "SELECT COUNT(*) FROM lan_sessions WHERE created > ?", (time.time() - SESSION_DAYS * 86400,)).fetchone()[0]
+    return info
+
+
+@app.post("/api/lan/password")
+def set_lan_password(payload: dict):
+    password = payload.get("password") or ""
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Use at least 8 characters")
+    _set_setting("lan_password_hash", _hash_password(password))
+    with sqlite3.connect(DB_PATH) as conn:  # a new password signs out every phone
+        _sessions_table(conn)
+        conn.execute("DELETE FROM lan_sessions")
+    return {"status": "saved"}
+
+
+@app.delete("/api/lan/sessions")
+def sign_out_all_devices():
+    with sqlite3.connect(DB_PATH) as conn:
+        _sessions_table(conn)
+        n = conn.execute("DELETE FROM lan_sessions").rowcount
+    return {"signed_out": n}
+
+
+@app.post("/api/login")
+def lan_login(payload: dict, request: Request):
+    ip = request.client.host if request.client else "?"
+    now = time.time()
+    recent = [t for t in _login_failures.get(ip, []) if now - t < 600]
+    if len(recent) >= 5:
+        raise HTTPException(status_code=429, detail="Too many wrong passwords. Try again in 10 minutes.")
+    stored = _get_setting("lan_password_hash")
+    if not stored:
+        raise HTTPException(status_code=403, detail="Set a password in Velvet's Settings on your computer first")
+    if not _check_password(payload.get("password") or "", stored):
+        _login_failures[ip] = recent + [now]
+        raise HTTPException(status_code=401, detail="Wrong password")
+    _login_failures.pop(ip, None)
+    import secrets
+    token = secrets.token_urlsafe(32)
+    with sqlite3.connect(DB_PATH) as conn:
+        _sessions_table(conn)
+        conn.execute("INSERT INTO lan_sessions (token_hash, device, created, last_seen) VALUES (?, ?, ?, ?)",
+                     (hashlib.sha256(token.encode()).hexdigest(), request.headers.get("user-agent", "")[:120], now, now))
+    from fastapi.responses import JSONResponse
+    resp = JSONResponse({"status": "ok"})
+    resp.set_cookie(SESSION_COOKIE, token, max_age=SESSION_DAYS * 86400, httponly=True, samesite="strict")
+    return resp
+
+
+@app.post("/api/logout")
+def lan_logout(request: Request):
+    token = request.cookies.get(SESSION_COOKIE, "")
+    if token:
+        with sqlite3.connect(DB_PATH) as conn:
+            _sessions_table(conn)
+            conn.execute("DELETE FROM lan_sessions WHERE token_hash = ?", (hashlib.sha256(token.encode()).hexdigest(),))
+    from fastapi.responses import JSONResponse
+    resp = JSONResponse({"status": "signed_out"})
+    resp.delete_cookie(SESSION_COOKIE)
+    return resp
 
 
 @app.get("/api/download-file/{track_id}")

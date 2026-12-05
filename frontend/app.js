@@ -1499,52 +1499,6 @@ async function playFreshPlaylist() {
   } catch (e) { console.warn("Fresh playlist fetch failed:", e); }
 }
 
-async function loadMadeForYou() {
-  const shelvesEl = document.getElementById("dynamicShelves");
-  if (!shelvesEl) return;
-  document.getElementById("madeForYouShelf")?.remove();
-
-  try {
-    const [statsRes, favRes] = await Promise.all([fetch("/api/stats"), fetch("/api/favorites")]);
-    const stats = await statsRes.json();
-    const favs = await favRes.json();
-
-    const artists = [...new Set([
-      ...(stats.top_artists || []).map(a => a.artist),
-      ...(favs.favorites || []).map(f => f.artist)
-    ].filter(Boolean))].slice(0, 3);
-
-    if (!artists.length) return;
-
-    const queries = await Promise.all(
-      artists.map(a => fetch(`/api/search?q=${encodeURIComponent(a)}&source=ytm&limit=5&warm=0`).then(r => r.json()).catch(() => ({ results: [] })))
-    );
-
-    const seen = new Set();
-    const mix = queries.flatMap(q => q.results || []).filter(t => {
-      if (!t.id || seen.has(t.id)) return false;
-      seen.add(t.id);
-      return true;
-    }).sort(() => Math.random() - 0.5).slice(0, 10);
-
-    if (!mix.length) return;
-
-    const shelf = document.createElement("div");
-    shelf.id = "madeForYouShelf";
-    shelf.className = "shelf";
-    shelf.innerHTML = `
-      <div class="shelf-header">
-        <h2>Made For You</h2>
-        <button id="playMadeForYouBtn" class="pill active" style="padding:5px 14px;font-size:0.78rem;">Play Mix</button>
-      </div>
-      <div class="card-row"></div>
-    `;
-    renderCardRow(shelf.querySelector(".card-row"), mix);
-    shelvesEl.prepend(shelf);
-    document.getElementById("playMadeForYouBtn").addEventListener("click", () => playFromList(mix, 0));
-    lucide.createIcons();
-  } catch (e) { console.warn("Made For You failed:", e); }
-}
 /* VELVET_V6_BRIDGE */
 (function initVelvetV6Bridge() {
   const drawer = document.getElementById("navDrawer");
@@ -1557,13 +1511,6 @@ async function loadMadeForYou() {
   backdrop?.addEventListener("click", closeDrawer);
   document.querySelectorAll(".nav-item").forEach(b => b.addEventListener("click", closeDrawer));
 
-  // Right stage Lyrics / Up Next switch
-  document.querySelectorAll(".seg-btn").forEach(btn => {
-    btn.addEventListener("click", () => {
-      document.querySelectorAll(".seg-btn").forEach(b => b.classList.toggle("active", b === btn));
-      if (btn.dataset.stagetab === "queue") document.getElementById("queueDrawer")?.classList.remove("hidden");
-    });
-  });
 
   // Sync Queue Count Badge + Artwork Placeholder + Inline Stage Lyrics
   const origRenderQueue = window.renderQueue;
@@ -1650,7 +1597,6 @@ async function loadMadeForYou() {
 
   // Populate 01 For You -> Made For You card instead of duplicating a 10-card shelf
   window.loadMadeForYou = async function() {
-    document.getElementById("madeForYouShelf")?.remove();
     const card = document.getElementById("madeForYouCard");
     if (!card) return;
     try {

@@ -5,6 +5,17 @@ title Velvet
 set "PY=%~dp0venv\Scripts\python.exe"
 set "URL=http://127.0.0.1:8000"
 
+rem "Start-Velvet.bat phone" (or Start-Velvet-Phone.bat) lets phones on your Wi-Fi use Velvet, with a password.
+set "VELVET_HOST=127.0.0.1"
+set "VELVET_LAN="
+if /i "%~1"=="phone" (
+  set "VELVET_HOST=0.0.0.0"
+  set "VELVET_LAN=1"
+  echo Phone mode: other devices on your Wi-Fi can open Velvet after logging in.
+  echo If Windows asks whether Python may use private networks, choose Allow.
+  echo.
+)
+
 if not exist "%PY%" (
   echo Velvet can't start: there is no Python environment in "%~dp0venv".
   echo.
@@ -17,7 +28,15 @@ if not exist "%PY%" (
 )
 
 rem Already running? Then just open the app window.
-call :is_up && goto open
+call :is_up && (
+  if defined VELVET_LAN (
+    echo Velvet is already running in normal mode. To switch to phone mode, close the
+    echo "Velvet server" window in the taskbar, then start Start-Velvet-Phone.bat again.
+    echo.
+    pause
+  )
+  goto open
+)
 
 rem Start the server in its own minimised window (see tools\run-server.cmd).
 rem Output goes to velvet.log; if the server stops with an error, that window shows it.

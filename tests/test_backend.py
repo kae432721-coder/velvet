@@ -618,3 +618,64 @@ def test_lyrics_from_lrclib_are_preferred(client, net):
     data = client.get("/api/lyrics", params={"title": "Has Lyrics", "artist": "X"}).json()
     assert data["lyrics"] == "[00:01.00]hello"
     assert not any(c.startswith("lyrics:") for c in FakeYTMusic.calls)
+
+
+# ---------- phone mode ----------
+PHONE = {"x-test-remote": "1"}
+
+
+def test_other_devices_are_refused_when_phone_mode_is_off(client, monkeypatch):
+    monkeypatch.setattr(main, "LAN_MODE", False)
+    assert client.get("/api/health", headers=PHONE).status_code == 403
+    assert client.get("/api/health").status_code == 200, "this computer still works"
+
+
+def test_phone_must_log_in(client, monkeypatch):
+    monkeypatch.setattr(main, "LAN_MODE", True)
+    assert client.get("/api/health", headers=PHONE).status_code == 401
+    r = client.get("/", headers=PHONE, follow_redirects=False)
+    assert r.status_code == 302 and r.headers["location"] == "/login.html"
+    assert client.post("/api/login", json={"password": "whatever"}, headers=PHONE).status_code == 403, "no password set yet"
+
+
+def test_phone_logs_in_with_the_password_set_on_the_computer(client, monkeypatch):
+    monkeypatch.setattr(main, "LAN_MODE", True)
+    assert client.post("/api/lan/password", json={"password": "short"}).status_code == 400
+    assert client.post("/api/lan/password", json={"password": "velvet-at-home"}).status_code == 200
+    assert client.post("/api/login", json={"password": "wrong-one"}, headers=PHONE).status_code == 401
+    r = client.post("/api/login", json={"password": "velvet-at-home"}, headers=PHONE)
+    assert r.status_code == 200 and "velvet_session" in r.cookies
+    assert client.get("/api/health", headers=PHONE).status_code == 200
+    assert "httponly" in r.headers["set-cookie"].lower() and "samesite=strict" in r.headers["set-cookie"].lower()
+
+
+def test_computer_only_actions_are_blocked_from_phones(client, monkeypatch):
+    monkeypatch.setattr(main, "LAN_MODE", True)
+    client.post("/api/lan/password", json={"password": "velvet-at-home"})
+    client.post("/api/login", json={"password": "velvet-at-home"}, headers=PHONE)
+    for method, path in (("post", "/api/lan/password"), ("delete", "/api/lan/sessions"),
+                         ("post", "/api/open-folder"), ("post", "/api/scan-local")):
+        assert getattr(client, method)(path, headers=PHONE).status_code == 403, path
+
+
+def test_too_many_wrong_passwords_are_slowed_down(client, monkeypatch):
+    monkeypatch.setattr(main, "LAN_MODE", True)
+    client.post("/api/lan/password", json={"password": "velvet-at-home"})
+    for _ in range(5):
+        client.post("/api/login", json={"password": "guess"}, headers=PHONE)
+    assert client.post("/api/login", json={"password": "velvet-at-home"}, headers=PHONE).status_code == 429
+
+
+def test_changing_the_password_signs_out_phones(client, monkeypatch):
+    monkeypatch.setattr(main, "LAN_MODE", True)
+    client.post("/api/lan/password", json={"password": "velvet-at-home"})
+    client.post("/api/login", json={"password": "velvet-at-home"}, headers=PHONE)
+    assert client.get("/api/health", headers=PHONE).status_code == 200
+    client.post("/api/lan/password", json={"password": "a-new-password"})
+    assert client.get("/api/health", headers=PHONE).status_code == 401
+
+
+def test_passwords_are_stored_hashed():
+    stored = main._hash_password("velvet-at-home")
+    assert "velvet-at-home" not in stored and stored.startswith("pbkdf2$")
+    assert main._check_password("velvet-at-home", stored) and not main._check_password("nope", stored)

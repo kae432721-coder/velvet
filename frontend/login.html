@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Velvet — log in</title>
+  <style>
+    :root { --ivory: #f2e6d8; --brass: #d6ae6b; --claret: #4a1428; }
+    * { box-sizing: border-box; margin: 0; }
+    body {
+      min-height: 100vh; display: grid; place-items: center; padding: 24px;
+      font-family: "Bricolage Grotesque", system-ui, sans-serif; color: var(--ivory);
+      background:
+        radial-gradient(70% 60% at 20% 15%, #5a1830 0%, transparent 70%),
+        radial-gradient(60% 50% at 85% 85%, #3a0f26 0%, transparent 70%),
+        linear-gradient(160deg, #24091a, #10050b);
+    }
+    form {
+      width: min(360px, 100%); padding: 28px 24px; border-radius: 20px;
+      background: linear-gradient(160deg, #3a1224 0%, #22091a 55%, #170611 100%);
+      border: 1px solid rgba(255, 228, 236, 0.14); box-shadow: 0 40px 90px rgba(6, 1, 4, 0.7);
+    }
+    .brand { font-size: 1.8rem; font-weight: 800; letter-spacing: -0.04em; }
+    .brand em { font-style: normal; color: var(--brass); }
+    p { margin-top: 6px; font-size: 0.9rem; color: rgba(242, 230, 216, 0.66); line-height: 1.45; }
+    label { display: block; margin-top: 20px; font-size: 0.84rem; font-weight: 600; }
+    input {
+      width: 100%; margin-top: 6px; padding: 12px 14px; border-radius: 12px; font: inherit; font-size: 1rem;
+      background: rgba(10, 3, 7, 0.45); border: 1px solid rgba(255, 228, 236, 0.18); color: var(--ivory);
+    }
+    input:focus { outline: 2px solid var(--brass); border-color: transparent; }
+    button {
+      width: 100%; margin-top: 18px; height: 44px; border: none; border-radius: 999px; cursor: pointer;
+      background: var(--brass); color: #2a0d19; font: inherit; font-weight: 700; font-size: 0.95rem;
+    }
+    button:disabled { opacity: 0.6; cursor: default; }
+    .error { margin-top: 12px; color: #ffb3c1; font-size: 0.86rem; min-height: 1.2em; }
+  </style>
+</head>
+<body>
+  <form id="loginForm">
+    <div class="brand">velvet<em>.</em></div>
+    <p>Enter the password you set in Velvet's Settings on your computer.</p>
+    <label for="pw">Password</label>
+    <input id="pw" type="password" autocomplete="current-password" required autofocus />
+    <button id="go" type="submit">Log in</button>
+    <div class="error" id="err" role="alert"></div>
+  </form>
+  <script>
+    const form = document.getElementById("loginForm"), err = document.getElementById("err"), go = document.getElementById("go");
+    form.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      go.disabled = true; err.textContent = "";
+      try {
+        const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ password: document.getElementById("pw").value }) });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) throw new Error(data.detail || "Couldn't log in");
+        location.href = "/";
+      } catch (ex) { err.textContent = ex.message; go.disabled = false; }
+    });
+  </script>
+</body>
+</html>

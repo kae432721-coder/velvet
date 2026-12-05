@@ -186,6 +186,9 @@ def client(net, resolver, monkeypatch):
     monkeypatch.setattr(main, "_background_lookups", 0)
     FakeYTMusic.calls.clear()
     monkeypatch.setattr(main, "HAS_SAAVN", False)
+    # the test client isn't 127.0.0.1; treat it as this computer unless a test says it's a phone
+    monkeypatch.setattr(main, "_is_local_client", lambda req: req.headers.get("x-test-remote") != "1")
+    main._login_failures.clear()
     monkeypatch.setattr(main, "ytm", FakeYTMusic())
     main._http_client = httpx.AsyncClient(transport=httpx.MockTransport(net.handler), follow_redirects=True)
     with sqlite_reset():

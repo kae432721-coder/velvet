@@ -323,10 +323,6 @@ body.is-buffering .play-btn::after, body.is-buffering .fs-play::after { border-t
 }
 .dl-where-help { margin-top: 8px; font-size: 0.8rem; line-height: 1.5; color: var(--ivory-2); max-width: 66ch; }
 .dl-where-actions { display: flex; gap: 8px; flex-shrink: 0; }
-
-/* subtitles now come from the server in proper sentence case (keeps "English", "Hindi" capitalised) */
-#heroSubtitle { text-transform: none !important; }
-#heroSubtitle::first-letter { text-transform: none !important; }
 .dl-scan-label { font-size: 0.8rem; color: var(--ivory-2); margin: 4px 2px 8px; }
 
 /* ---------- On/off switch (auto-download) ---------- */
@@ -412,3 +408,15 @@ body.is-buffering .play-btn::after, body.is-buffering .fs-play::after { border-t
   .col-head { flex-direction: column; align-items: flex-start; }
   .col-art { width: 128px; height: 128px; }
 }
+
+/* ---------- Phone access card ---------- */
+.phone-card { margin-top: 20px; }
+.phone-text { font-size: 0.86rem; color: var(--ivory-2); line-height: 1.55; margin-bottom: 10px; max-width: 70ch; }
+.phone-text strong { color: var(--ivory); }
+.phone-addr { font-family: var(--font-time); font-size: 0.9rem; color: var(--brass-hi); background: rgba(10, 3, 7, 0.45);
+  padding: 4px 10px; border-radius: 8px; user-select: all; }
+.phone-pw { display: flex; gap: 8px; flex-wrap: wrap; max-width: 520px; }
+.phone-pw input { flex: 1 1 220px; padding: 10px 12px; border-radius: 12px; font: inherit; background: rgba(10, 3, 7, 0.45);
+  border: 1px solid var(--border-hi); color: var(--ivory); }
+.phone-pw input:focus { outline: 2px solid var(--brass); border-color: transparent; }
+.phone-actions { margin-top: 12px; }

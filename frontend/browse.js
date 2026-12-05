@@ -278,4 +278,68 @@
   }
   window.addEventListener("popstate", routeFromHash);
   routeFromHash();
+
+  // =========================================================
+  // Settings: use Velvet on your phone (opt-in, password protected)
+  // =========================================================
+  const phoneBody = document.getElementById("phoneBody");
+  async function renderPhoneCard() {
+    if (!phoneBody) return;
+    let st;
+    try { st = await fetch("/api/lan").then(json); } catch { phoneBody.innerHTML = `<p class="muted">Couldn't check phone access.</p>`; return; }
+    if (!st.on_this_computer) {
+      phoneBody.innerHTML = `<p class="phone-text">You're using Velvet from another device. Music plays on this device.</p>
+        <div class="phone-actions"><button class="v-btn v-btn-ghost" id="phoneLogout">Log out on this device</button></div>`;
+      document.getElementById("phoneLogout").onclick = async () => { await fetch("/api/logout", { method: "POST" }); location.href = "/login.html"; };
+      return;
+    }
+    const pwForm = `
+      <form class="phone-pw" id="phonePwForm">
+        <input type="password" id="phonePw" minlength="8" required placeholder="${st.has_password ? "New password" : "Choose a password (8+ characters)"}" autocomplete="new-password" aria-label="Phone password" />
+        <button class="v-btn v-btn-primary" type="submit">${st.has_password ? "Change password" : "Set password"}</button>
+      </form>`;
+    if (!st.enabled) {
+      phoneBody.innerHTML = `
+        <p class="phone-text">Right now only this computer can use Velvet. To listen from your phone on the same Wi-Fi,
+          close Velvet and start it with <strong>Start-Velvet-Phone.bat</strong> instead. Phones then log in with a password.</p>
+        <p class="phone-text">${st.has_password ? "A phone password is set." : "Set the password first:"}</p>${pwForm}`;
+    } else {
+      const addr = st.addresses.length
+        ? st.addresses.map(a => `<code class="phone-addr">${esc(a)}</code>`).join(" ")
+        : `<span>Couldn't find this computer's Wi-Fi address. Check that it's connected to Wi-Fi.</span>`;
+      phoneBody.innerHTML = `
+        <p class="phone-text">Phone mode is on. On your phone, connect to the same Wi-Fi and open:</p>
+        <p class="phone-text">${addr}</p>
+        <p class="phone-text">${st.has_password ? `Phones log in with your password. ${st.signed_in_devices} device${st.signed_in_devices === 1 ? " is" : "s are"} signed in.`
+                                                 : "<strong>Set a password</strong> so your phone can log in. Until then nobody else can get in."}</p>
+        ${pwForm}
+        ${st.signed_in_devices ? `<div class="phone-actions"><button class="v-btn v-btn-ghost" id="phoneSignOutAll">Sign out all phones</button></div>` : ""}`;
+    }
+    document.getElementById("phonePwForm")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      try {
+        await post("/api/lan/password", { password: document.getElementById("phonePw").value });
+        toast(st.has_password ? "Password changed. Phones need to log in again." : "Password set");
+        renderPhoneCard();
+      } catch (err) { toast(err.message, { type: "error" }); }
+    });
+    document.getElementById("phoneSignOutAll")?.addEventListener("click", async () => {
+      const r = await fetch("/api/lan/sessions", { method: "DELETE" }).then(json);
+      toast(`Signed out ${r.signed_out} device${r.signed_out === 1 ? "" : "s"}`);
+      renderPhoneCard();
+    });
+  }
+  const prevSwitch = window.switchView;
+  window.switchView = function (name) { prevSwitch(name); if (name === "settings") renderPhoneCard(); };
+  if (location.hash === "#settings") renderPhoneCard();
+
+  // A phone whose session expired gets sent back to the login page
+  const origFetch = window.fetch;
+  window.fetch = async (...args) => {
+    const res = await origFetch(...args);
+    if (res.status === 401 && String(args[0]).startsWith("/api/") && !String(args[0]).startsWith("/api/login")) {
+      location.href = "/login.html";
+    }
+    return res;
+  };
 })();
