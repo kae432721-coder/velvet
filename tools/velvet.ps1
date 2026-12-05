@@ -167,7 +167,7 @@ function Show-Status {
   if ($s) {
     $avg = if ($s.avg_ms) { "{0:N1} s" -f ($s.avg_ms / 1000) } else { "none yet" }
     Write-Info ("Song lookups: {0} done, average {1}; {2} songs ready to play instantly" -f $s.done, $avg, $s.cached_urls)
-    if ($s.warmups_paused_s -gt 0) { Write-Warn2 ("YouTube asked Velvet to slow down; background prep resumes in {0} min" -f [math]::Ceiling($s.warmups_paused_s / 60)) }
+    if ($s.warmups_paused_s -gt 0) { Write-Warn2 ("The music service asked Velvet to slow down; background prep resumes in {0} min" -f [math]::Ceiling($s.warmups_paused_s / 60)) }
   }
   try {
     $dl = Invoke-RestMethod -Uri "$Url/api/auto-download" -TimeoutSec 2

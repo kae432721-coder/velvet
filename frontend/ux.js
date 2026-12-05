@@ -119,7 +119,7 @@
     if (on) {
       slowTimer = setTimeout(() => {
         if (document.body.classList.contains("is-buffering")) {
-          status.textContent = "Getting this song from YouTube… the first play takes a few seconds";
+          status.textContent = "Fetching this song… the first play takes a few seconds";
         }
       }, 2500);
     }
@@ -326,7 +326,7 @@
         : AUTO_HELP;
     }
     if (s.current) return `Downloading "${s.current}"… ${s.queued} more waiting.`;
-    if (s.queued) return `${s.queued} liked song${s.queued === 1 ? "" : "s"} waiting to download (one at a time, to stay gentle with YouTube).`;
+    if (s.queued) return `${s.queued} liked song${s.queued === 1 ? "" : "s"} waiting to download (one at a time, so playback stays smooth).`;
     return s.liked_not_downloaded ? "On. Some liked songs couldn't be downloaded yet; Velvet will try again later." : "On. All your liked songs are downloaded.";
   }
   async function refreshAuto() {

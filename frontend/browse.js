@@ -24,7 +24,7 @@
     grid.innerHTML = "";
     grid.className = "pl-grid";
     if (!data.playlists.length) {
-      grid.innerHTML = `<p class="muted">No playlists yet. Create one, or import a playlist from YouTube or YouTube Music with its link.</p>`;
+      grid.innerHTML = `<p class="muted">No playlists yet. Create one, or import an existing playlist by pasting its link.</p>`;
       document.getElementById("activePlaylistView").classList.add("hidden");
       return;
     }
@@ -123,7 +123,7 @@
   };
 
   document.getElementById("importPlaylistBtn")?.addEventListener("click", async () => {
-    const link = await askText("Import a playlist", "Paste a YouTube or YouTube Music playlist link", "Import");
+    const link = await askText("Import a playlist", "Paste the playlist link", "Import");
     if (!link) return;
     const dismiss = toast("Importing playlist…", { duration: 60000 });
     try {

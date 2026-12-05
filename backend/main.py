@@ -1124,7 +1124,7 @@ async def artist_by_name(name: str = Query(..., min_length=1)):
     first = name.split(",")[0].split("&")[0].strip()
     res = (await search_artists(first, 1))["results"]
     if not res:
-        raise HTTPException(status_code=404, detail=f"Couldn't find {first} on YouTube Music")
+        raise HTTPException(status_code=404, detail=f"Couldn't find an artist page for {first}")
     return res[0]
 
 
@@ -1845,7 +1845,7 @@ async def import_playlist(payload: dict):
     """Copy a YouTube or YouTube Music playlist into Velvet from its link."""
     pid = _playlist_id_from_link(payload.get("url") or "")
     if not pid:
-        raise HTTPException(status_code=400, detail="That doesn't look like a YouTube or YouTube Music playlist link")
+        raise HTTPException(status_code=400, detail="That doesn't look like a playlist link Velvet can import")
     try:
         data = await asyncio.to_thread(lambda: _yt().get_playlist(pid, limit=500))
     except Exception as e:
