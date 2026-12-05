@@ -464,3 +464,22 @@ html, body {
   transition: 0.16s;
 }
 .shelf-arrow:hover { color: var(--text); border-color: var(--border-hi); background: var(--surface-hover); }
+
+/* ---- Fixes from QA pass ---- */
+/* Top-artist pills in Listening Stats wrap instead of forcing a sideways scroll */
+#statsTopArtists { flex-wrap: wrap; }
+
+/* Visible keyboard focus (inputs keep their own outline:none but the wrapper lights up) */
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
+.search-bar-wrap:focus-within,
+.modal-input-row:focus-within { box-shadow: 0 0 0 2px color-mix(in oklch, var(--accent) 70%, transparent); }
+
+/* Respect the OS "reduce motion" setting */
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

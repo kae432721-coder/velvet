@@ -6,6 +6,9 @@
   favorites: new Set(),
   heroTracks: [],
   lyrics: [],
+  plainLyrics: [],
+  lyricsStatus: "idle", // idle | loading | done | error
+  stageTab: "lyrics",
   activeLyricIdx: -1,
   fsMode: "lyrics",
   activePreset: localStorage.getItem("velvet_preset") || "dynamic",
@@ -28,6 +31,24 @@ const PRESETS = [
   { id: "oceanic", name: "Oceanic Obsidian", desc: "Deep sapphire → abyss black", css: "radial-gradient(in oklch circle at 30% 15%, #0c2742 0%, #071324 55%, #040508 100%)" },
   { id: "rosewood", name: "Rosewood Velvet", desc: "Muted rose → warm mahogany", css: "radial-gradient(in oklch circle at 25% 25%, #471c2b 0%, #1f0e14 55%, #080506 100%)" },
 ];
+
+// --- Safety & artwork helpers ---
+// Escape any text before putting it into innerHTML (search queries, track titles, lyrics, playlist names...).
+const esc = (v) => String(v ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const FALLBACK_ART = "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="6" fill="#1c1c22"/><path d="M27 43a6 6 0 1 1-2-4.5V21l15-4v19.5a6 6 0 1 1-2-4.5V22.4l-11 2.9z" fill="#55555f"/></svg>');
+// Never return "" — an empty src makes the browser re-request the page and show a broken icon.
+function artFor(t) {
+  if (!t) return FALLBACK_ART;
+  if (t.thumbnail) return t.thumbnail;
+  if (String(t.id || "").startsWith("local_")) return `/api/local_cover/${encodeURIComponent(t.id)}`;
+  return FALLBACK_ART;
+}
+// Any cover that fails to load falls back to the placeholder.
+document.addEventListener("error", (e) => {
+  const img = e.target;
+  // Elements like the player cover get new src values over time, so check the src itself rather than a one-time flag
+  if (img && img.tagName === "IMG" && img.src !== FALLBACK_ART) img.src = FALLBACK_ART;
+}, true);
 
 const audio = document.getElementById("audioEl");
 let audioCtx, analyser, sourceNode, dataArray;
@@ -145,13 +166,16 @@ document.querySelectorAll("#langPills .pill").forEach(pill => {
   });
 });
 
+let homeRequestId = 0;
 async function loadHome(lang) {
+  const reqId = ++homeRequestId;
   const res = await fetch(`/api/home?lang=${encodeURIComponent(lang)}`);
   const data = await res.json();
+  if (reqId !== homeRequestId) return; // a newer language was picked meanwhile
   document.getElementById("heroTitle").textContent = data.hero.title;
   document.getElementById("heroSubtitle").textContent = data.hero.subtitle;
   state.heroTracks = data.hero.tracks;
-  document.getElementById("heroArtCluster").innerHTML = data.hero.tracks.slice(0, 3).map(t => `<img src="${t.thumbnail}" alt="" />`).join("");
+  document.getElementById("heroArtCluster").innerHTML = data.hero.tracks.slice(0, 3).map(t => `<img src="${esc(artFor(t))}" alt="" />`).join("");
 
   const recentWrap = document.getElementById("recentShelfWrap");
   if (data.recent && data.recent.length) {
@@ -164,12 +188,23 @@ async function loadHome(lang) {
   data.shelves.forEach(shelf => {
     const div = document.createElement("div");
     div.className = "shelf";
-    div.innerHTML = `<div class="shelf-header"><h2>${shelf.title}</h2></div><div class="card-row"></div>`;
+    div.innerHTML = `<div class="shelf-header"><h2>${esc(shelf.title)}</h2></div><div class="card-row"></div>`;
     renderCardRow(div.querySelector(".card-row"), shelf.tracks);
     shelvesEl.appendChild(div);
   });
   if (typeof loadMadeForYou === "function") loadMadeForYou();
   lucide.createIcons();
+}
+
+// Let keyboard users Tab to a track and press Enter/Space to play it
+function makeKeyboardPlayable(el, label) {
+  el.tabIndex = 0;
+  el.setAttribute("role", "button");
+  el.setAttribute("aria-label", `Play ${label}`);
+  el.addEventListener("keydown", (e) => {
+    if (e.target !== el || (e.key !== "Enter" && e.key !== " ")) return;
+    e.preventDefault(); e.stopPropagation(); el.click();
+  });
 }
 
 function renderCardRow(container, tracks) {
@@ -179,7 +214,7 @@ function renderCardRow(container, tracks) {
     card.className = "track-card";
     card.innerHTML = `
       <div class="card-img-wrap">
-        <img src="${t.thumbnail}" alt="" loading="lazy" />
+        <img src="${esc(artFor(t))}" alt="" loading="lazy" />
         <div class="card-actions-overlay">
           <button class="card-dl-btn card-next-btn" data-tip="Play Next">
             <i data-lucide="list-start" style="width:14px;height:14px"></i>
@@ -192,10 +227,11 @@ function renderCardRow(container, tracks) {
           </button>
         </div>
       </div>
-      <div class="card-title">${t.title}</div>
-      <div class="card-artist">${t.artist}</div>
+      <div class="card-title">${esc(t.title)}</div>
+      <div class="card-artist">${esc(t.artist)}</div>
     `;
     card.addEventListener("click", (e) => { if (!e.target.closest(".card-dl-btn")) playFromList(tracks, idx); });
+    makeKeyboardPlayable(card, `${t.title} by ${t.artist}`);
     card.querySelector(".card-next-btn").addEventListener("click", (e) => { e.stopPropagation(); playNext(t); });
     card.querySelector(".card-pl-btn").addEventListener("click", (e) => { e.stopPropagation(); openPlaylistModal(t); });
     card.querySelector(".card-actions-overlay .card-dl-btn:last-child").addEventListener("click", (e) => { e.stopPropagation(); downloadTrack(t, e.currentTarget); });
@@ -210,8 +246,8 @@ function renderTrackList(container, tracks) {
     const row = document.createElement("div");
     row.className = "track-row";
     row.innerHTML = `
-      <img src="${t.thumbnail}" alt="" />
-      <div class="row-meta"><div class="row-title">${t.title}</div><div class="row-artist">${t.artist}</div></div>
+      <img src="${esc(artFor(t))}" alt="" />
+      <div class="row-meta"><div class="row-title">${esc(t.title)}</div><div class="row-artist">${esc(t.artist)}</div></div>
       <div class="row-actions">
         <button class="icon-btn next-row-btn" data-tip="Play Next"><i data-lucide="list-start"></i></button>
         <button class="icon-btn queue-row-btn" data-tip="Add to Queue"><i data-lucide="list-plus"></i></button>
@@ -220,6 +256,7 @@ function renderTrackList(container, tracks) {
       </div>
     `;
     row.addEventListener("click", (e) => { if (!e.target.closest(".row-actions")) playFromList(tracks, idx); });
+    makeKeyboardPlayable(row, `${t.title} by ${t.artist}`);
     row.querySelector(".next-row-btn").addEventListener("click", (e) => { e.stopPropagation(); playNext(t); });
     row.querySelector(".queue-row-btn").addEventListener("click", (e) => { e.stopPropagation(); addToQueue(t); });
     row.querySelector(".pl-row-btn").addEventListener("click", (e) => { e.stopPropagation(); openPlaylistModal(t); });
@@ -369,15 +406,18 @@ async function playTrack(track) {
   audio.volume = state.crossfade > 0 ? 0.1 : state.userVolume;
   audio.play().catch(console.error);
 
+  resetProgressUI();
+  document.title = `${track.title} · ${track.artist} — Velvet`;
   document.getElementById("playerTitle").textContent = track.title;
   document.getElementById("playerArtist").textContent = track.artist;
   const thumb = document.getElementById("playerThumb");
-  thumb.src = track.thumbnail || "";
-  thumb.classList.toggle("hidden", !track.thumbnail);
+  const art = artFor(track);
+  thumb.src = art;
+  thumb.classList.toggle("hidden", art === FALLBACK_ART);
 
   ["fsLyricsTitle", "fsFocusTitle"].forEach(id => document.getElementById(id).textContent = track.title);
   ["fsLyricsArtist", "fsFocusArtist"].forEach(id => document.getElementById(id).textContent = track.artist);
-  ["fsLyricsArt", "fsFocusArt"].forEach(id => document.getElementById(id).src = track.thumbnail || "");
+  ["fsLyricsArt", "fsFocusArt"].forEach(id => document.getElementById(id).src = art);
 
   if (state.activePreset === "dynamic") applyDynamicHue(track.title, track.thumbnail);
   updateFavIcon();
@@ -457,13 +497,18 @@ function parseLRC(lrc) {
   }
   return lines;
 }
+let lyricsRequestId = 0;
 async function loadLyrics(track) {
   const container = document.getElementById("lyricsContainer");
   container.innerHTML = `<p class="lyric-line active">Loading lyrics...</p>`;
-  state.lyrics = []; state.activeLyricIdx = -1;
+  state.lyrics = []; state.plainLyrics = []; state.activeLyricIdx = -1; state.lyricsStatus = "loading";
+  const reqId = ++lyricsRequestId;
+  renderStageLyrics();
   try {
     const res = await fetch(`/api/lyrics?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist)}`);
     const data = await res.json();
+    if (reqId !== lyricsRequestId) return; // user already skipped to another track
+    state.lyricsStatus = "done";
     if (data.synced && data.lyrics) {
       state.lyrics = parseLRC(data.lyrics);
       container.innerHTML = "";
@@ -474,11 +519,41 @@ async function loadLyrics(track) {
         container.appendChild(p);
       });
     } else if (data.plain) {
-      container.innerHTML = data.plain.split("\n").map(l => `<p class="lyric-line active" style="opacity:0.85;font-size:1.5rem">${l}</p>`).join("");
+      state.plainLyrics = data.plain.split("\n").map(l => l.trim()).filter(Boolean);
+      container.innerHTML = data.plain.split("\n").map(l => `<p class="lyric-line active" style="opacity:0.85;font-size:1.5rem">${esc(l)}</p>`).join("");
     } else container.innerHTML = `<p class="lyric-line active">No lyrics found for this track.</p>`;
-  } catch { container.innerHTML = `<p class="lyric-line active">Could not load lyrics.</p>`; }
+  } catch {
+    if (reqId !== lyricsRequestId) return;
+    state.lyricsStatus = "error";
+    container.innerHTML = `<p class="lyric-line active">Could not load lyrics.</p>`;
+  }
+  document.dispatchEvent(new Event("velvet:lyrics"));
+  renderStageLyrics();
   if (typeof syncPipLyrics === "function") syncPipLyrics();
 }
+// Small 3-line lyrics view in the right-hand player panel
+function renderStageLyrics() {
+  const box = document.getElementById("stageLyricsBox");
+  if (!box || state.stageTab === "queue") return;
+  const lines = (a, b, c, activeIdx = 1) =>
+    [a, b, c].map((txt, i) => `<div class="lyr${i === activeIdx ? " active" : ""}">${esc(txt)}</div>`).join("");
+  if (!state.currentTrack) {
+    box.innerHTML = lines("Play any track to sync lyrics", "Velvet Live Stage", "Press F for fullscreen lyrics");
+  } else if (state.lyricsStatus === "loading") {
+    box.innerHTML = lines("", "Loading lyrics…", "");
+  } else if (state.lyrics.length) {
+    const i = Math.max(state.activeLyricIdx, 0);
+    // Before the first line starts, show the opening lines without highlighting
+    const active = state.activeLyricIdx < 0 ? -1 : 1;
+    if (state.activeLyricIdx < 0) box.innerHTML = lines("", state.lyrics[0]?.text || "", state.lyrics[1]?.text || "", active);
+    else box.innerHTML = lines(state.lyrics[i - 1]?.text || "", state.lyrics[i]?.text || "", state.lyrics[i + 1]?.text || "");
+  } else if (state.plainLyrics.length) {
+    box.innerHTML = lines(state.plainLyrics[0] || "", state.plainLyrics[1] || "", state.plainLyrics[2] || "", 0);
+  } else {
+    box.innerHTML = lines("", state.lyricsStatus === "error" ? "Couldn't load lyrics" : "No lyrics for this track", "Press F for fullscreen view");
+  }
+}
+
 function updateActiveLyric(t) {
   if (!state.lyrics.length) return;
   let idx = -1;
@@ -545,7 +620,20 @@ document.getElementById("fsVolume").addEventListener("input", (e) => {
   state.userVolume = parseFloat(e.target.value);
   audio.volume = state.userVolume;
 });
-function fmt(s) { return `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, "0")}`; }
+function fmt(s) {
+  if (!isFinite(s) || s < 0) return "0:00";
+  return `${Math.floor(s / 60)}:${Math.floor(s % 60).toString().padStart(2, "0")}`;
+}
+function resetProgressUI(duration = 0) {
+  ["progressFill", "fsFill1", "fsFill2"].forEach(id => { const el = document.getElementById(id); if (el) el.style.width = "0%"; });
+  const dur = duration ? fmt(duration) : "--:--";
+  document.getElementById("timeDisplay").textContent = `0:00 / ${dur}`;
+  ["fsCur1", "fsCur2"].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = "0:00"; });
+  ["fsDur1", "fsDur2"].forEach(id => { const el = document.getElementById(id); if (el) el.textContent = dur; });
+}
+audio.addEventListener("loadedmetadata", () => {
+  if (audio.currentTime < 0.5) resetProgressUI(audio.duration);
+});
 
 // Fullscreen Toggle & Mode Switch
 const fsOverlay = document.getElementById("fullscreenOverlay");
@@ -613,8 +701,8 @@ async function loadDownloads() {
     const row = document.createElement("div");
     row.className = "track-row";
     row.innerHTML = `
-      <img src="${t.thumbnail}" alt="" />
-      <div class="row-meta"><div class="row-title">${t.title}</div><div class="row-artist">${t.artist}</div></div>
+      <img src="${esc(artFor(t))}" alt="" />
+      <div class="row-meta"><div class="row-title">${esc(t.title)}</div><div class="row-artist">${esc(t.artist)}</div></div>
       <div class="row-actions">
         <button class="icon-btn del-dl-btn" data-tip="Delete Offline File" style="color:#f87171"><i data-lucide="trash-2"></i></button>
       </div>
@@ -622,6 +710,7 @@ async function loadDownloads() {
     row.addEventListener("click", (e) => { if (!e.target.closest(".del-dl-btn")) playFromList(tracks, idx); });
     row.querySelector(".del-dl-btn").addEventListener("click", async (e) => {
       e.stopPropagation();
+      if (!confirm(`Delete "${t.title}" from your computer? This can't be undone.`)) return;
       await fetch(`/api/downloads/${encodeURIComponent(t.id)}`, { method: "DELETE" });
       loadDownloads();
     });
@@ -656,17 +745,16 @@ document.querySelectorAll(".fav-btn").forEach(b => b.addEventListener("click", t
 
 document.getElementById("queueToggleBtn").addEventListener("click", () => document.getElementById("queueDrawer").classList.toggle("hidden"));
 document.getElementById("closeQueueBtn").addEventListener("click", () => document.getElementById("queueDrawer").classList.add("hidden"));
-function renderQueue() { renderTrackList(document.getElementById("queueList"), state.queue); }
 
 let searchTimer;
 async function doSearch(q, container, source = "ytm") {
   if (!q.trim()) { container.innerHTML = ""; return; }
-  container.innerHTML = `<p class="muted" style="padding:12px">Searching "${q}"...</p>`;
+  container.innerHTML = `<p class="muted" style="padding:12px">Searching "${esc(q)}"...</p>`;
   try {
     const res = await fetch(`/api/search?q=${encodeURIComponent(q)}&source=${source}&limit=15`);
     const data = await res.json();
     renderTrackList(container, data.results || []);
-  } catch (err) { container.innerHTML = `<p class="muted" style="padding:12px">Search failed: ${err.message}</p>`; }
+  } catch (err) { container.innerHTML = `<p class="muted" style="padding:12px">Search failed: ${esc(err.message)}</p>`; }
 }
 const searchInput = document.getElementById("searchInput");
 const sourceSelect = document.getElementById("sourceSelect");
@@ -730,6 +818,13 @@ function initTooltips() {
 }
 initTooltips();
 
+// Screen readers can't read data-tip, so mirror it into aria-label on every icon button (including ones rendered later)
+function labelIconButtons(root = document) {
+  root.querySelectorAll("button[data-tip]:not([aria-label])").forEach(b => b.setAttribute("aria-label", b.dataset.tip));
+}
+labelIconButtons();
+new MutationObserver(() => labelIconButtons()).observe(document.body, { childList: true, subtree: true });
+
 
 // --- PART 1: PLAY NEXT, QUEUE REORDER, PLAYLISTS & STATS ---
 function playNext(track) {
@@ -759,8 +854,8 @@ function renderQueue() {
     row.className = "track-row";
     if (idx === state.currentIndex) row.style.borderColor = "var(--accent)";
     row.innerHTML = `
-      <img src="${t.thumbnail || ""}" alt="" />
-      <div class="row-meta"><div class="row-title">${t.title}</div><div class="row-artist">${t.artist}</div></div>
+      <img src="${esc(artFor(t))}" alt="" />
+      <div class="row-meta"><div class="row-title">${esc(t.title)}</div><div class="row-artist">${esc(t.artist)}</div></div>
       <div class="row-actions">
         <button class="icon-btn q-up" data-tip="Move Up"><i data-lucide="chevron-up" style="width:15px;height:15px"></i></button>
         <button class="icon-btn q-rm" data-tip="Remove"><i data-lucide="x" style="width:15px;height:15px"></i></button>
@@ -827,7 +922,7 @@ async function loadPlaylists() {
     const card = document.createElement("div");
     card.className = `preset-card ${activePlaylistId === pl.id ? "active" : ""}`;
     card.style.background = "linear-gradient(in oklch 135deg, #24192b 0%, #101014 100%)";
-    card.innerHTML = `<div class="preset-name">${pl.name}</div><div class="preset-desc">${pl.count} tracks</div>`;
+    card.innerHTML = `<div class="preset-name">${esc(pl.name)}</div><div class="preset-desc">${pl.count} tracks</div>`;
     card.addEventListener("click", () => openPlaylistView(pl));
     grid.appendChild(card);
   });
@@ -862,7 +957,7 @@ async function openPlaylistModal(track) {
   (data.playlists || []).forEach(pl => {
     const row = document.createElement("div");
     row.className = "track-row";
-    row.innerHTML = `<div class="row-meta"><div class="row-title">${pl.name}</div><div class="row-artist">${pl.count} tracks</div></div>`;
+    row.innerHTML = `<div class="row-meta"><div class="row-title">${esc(pl.name)}</div><div class="row-artist">${pl.count} tracks</div></div>`;
     row.addEventListener("click", async () => {
       await fetch(`/api/playlists/${pl.id}/tracks`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(pendingTrackForPl) });
       plModal.classList.add("hidden");
@@ -893,7 +988,7 @@ async function loadStats() {
   `;
   renderTrackList(document.getElementById("statsTopTracks"), data.top_tracks);
   document.getElementById("statsTopArtists").innerHTML = (data.top_artists || [])
-    .map(a => `<span class="pill active">${a.artist} (${a.plays})</span>`).join("");
+    .map(a => `<span class="pill active">${esc(a.artist)} (${esc(a.plays)})</span>`).join("");
 }
 
 
@@ -1331,19 +1426,18 @@ async function loadMadeForYou() {
 
   const origPlayTrack = window.playTrack;
   window.playTrack = async function(track) {
-    document.getElementById("playerArtPlaceholder")?.classList.toggle("hidden", !!(track && track.thumbnail));
+    document.getElementById("playerArtPlaceholder")?.classList.toggle("hidden", !!track && artFor(track) !== FALLBACK_ART);
     return origPlayTrack ? origPlayTrack(track) : null;
   };
 
+  let lastStageIdx = null;
   audio.addEventListener("timeupdate", () => {
-    const box = document.getElementById("stageLyricsBox");
-    if (!box || !state.lyrics.length || state.activeLyricIdx < 0) return;
-    const i = state.activeLyricIdx;
-    const prev = state.lyrics[i - 1]?.text || "";
-    const cur = state.lyrics[i]?.text || "";
-    const next = state.lyrics[i + 1]?.text || "";
-    box.innerHTML = `<div class="lyr">${prev}</div><div class="lyr active">${cur}</div><div class="lyr">${next}</div>`;
+    if (state.stageTab === "queue" || !state.lyrics.length) return;
+    if (state.activeLyricIdx === lastStageIdx) return; // only redraw when the line changes
+    lastStageIdx = state.activeLyricIdx;
+    renderStageLyrics();
   });
+  document.addEventListener("velvet:lyrics", () => { lastStageIdx = null; });
 })();
 
 
@@ -1365,10 +1459,10 @@ async function loadMadeForYou() {
       const row = document.createElement("div");
       row.className = "stage-upnext-row";
       row.innerHTML = `
-        <img src="${t.thumbnail || ""}" alt="" />
+        <img src="${esc(artFor(t))}" alt="" />
         <div class="stage-upnext-meta">
-          <div class="stage-upnext-t">${t.title}</div>
-          <div class="stage-upnext-a">${t.artist}</div>
+          <div class="stage-upnext-t">${esc(t.title)}</div>
+          <div class="stage-upnext-a">${esc(t.artist)}</div>
         </div>
       `;
       row.addEventListener("click", () => {
@@ -1386,17 +1480,12 @@ async function loadMadeForYou() {
     btn.parentNode.replaceChild(clone, btn);
     clone.addEventListener("click", () => {
       stageTab = clone.dataset.stagetab || "lyrics";
+      state.stageTab = stageTab;
       document.querySelectorAll(".seg-btn").forEach(b => b.classList.toggle("active", b === clone));
       if (stageTab === "queue") {
         renderStageInlineQueue();
       } else {
-        const box = document.getElementById("stageLyricsBox");
-        if (box && state.lyrics.length && state.activeLyricIdx >= 0) {
-          const i = state.activeLyricIdx;
-          box.innerHTML = `<div class="lyr">${state.lyrics[i - 1]?.text || ""}</div><div class="lyr active">${state.lyrics[i]?.text || ""}</div><div class="lyr">${state.lyrics[i + 1]?.text || ""}</div>`;
-        } else if (box) {
-          box.innerHTML = `<div class="lyr">Play any track to sync lyrics</div><div class="lyr active">Velvet Live Stage</div><div class="lyr">Press F for fullscreen lyrics</div>`;
-        }
+        renderStageLyrics();
       }
     });
   });
@@ -1429,7 +1518,7 @@ async function loadMadeForYou() {
       const mix = queries.flatMap(q => q.results || []).filter(t => t.id && !seen.has(t.id) && seen.add(t.id)).slice(0, 12);
       if (!mix.length) return;
       const art = card.querySelector(".mix-art");
-      if (art && mix[0].thumbnail) art.innerHTML = `<img src="${mix[0].thumbnail}" alt="" style="width:100%;height:100%;object-fit:cover;" />`;
+      if (art && mix[0].thumbnail) art.innerHTML = `<img src="${esc(mix[0].thumbnail)}" alt="" style="width:100%;height:100%;object-fit:cover;" />`;
       const sub = card.querySelector(".mix-sub");
       if (sub) sub.textContent = `${artists.join(", ")} · ${mix.length} tracks`;
       card.onclick = () => playFromList(mix, 0);
@@ -1446,8 +1535,8 @@ async function loadMadeForYou() {
         row.className = "v-recent-row";
         row.innerHTML = `
           <span class="v-r-num">${String(idx + 1).padStart(2, "0")}</span>
-          <img class="v-r-art" src="${t.thumbnail || ""}" alt="" loading="lazy" />
-          <div style="min-width:0;"><div class="v-r-title">${t.title}</div><div class="v-r-artist">${t.artist}</div></div>
+          <img class="v-r-art" src="${esc(artFor(t))}" alt="" loading="lazy" />
+          <div style="min-width:0;"><div class="v-r-title">${esc(t.title)}</div><div class="v-r-artist">${esc(t.artist)}</div></div>
           <button class="i-btn" title="Play Next"><i data-lucide="list-start" style="width:14px;height:14px"></i></button>
         `;
         row.addEventListener("click", (e) => { if (!e.target.closest("button")) playFromList(tracks, idx); });
@@ -1460,7 +1549,6 @@ async function loadMadeForYou() {
     return origRenderCardRow(container, tracks);
   };
 
-  if (typeof loadHome === "function") loadHome(state.lang);
 })();
 
 
@@ -1518,5 +1606,4 @@ async function loadMadeForYou() {
     new MutationObserver(enhanceShelves).observe(target, { childList: true });
     enhanceShelves();
   }
-  if (typeof loadHome === "function") loadHome(state.lang);
 })();

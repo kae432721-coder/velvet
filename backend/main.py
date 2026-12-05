@@ -1,5 +1,7 @@
 ﻿import hashlib
 import asyncio
+import os
+import time
 import re
 import sqlite3
 from pathlib import Path
@@ -27,12 +29,31 @@ DB_PATH = APP_DIR / "velvet.db"
 MUSIC_DIR.mkdir(parents=True, exist_ok=True)
 
 app = FastAPI(title="Velvet Music Server")
+# Only the Velvet page itself may call the API. With "*", any website open in your browser
+# could read your library, delete downloads or trigger folder scans on this server.
+# Add extra origins (comma-separated) via VELVET_ALLOWED_ORIGINS if you really need them.
+ALLOWED_ORIGINS = [
+    "http://127.0.0.1:8000",
+    "http://localhost:8000",
+    *[o.strip() for o in os.environ.get("VELVET_ALLOWED_ORIGINS", "").split(",") if o.strip()],
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "DELETE"],
+    allow_headers=["Content-Type"],
 )
+
+
+@app.middleware("http")
+async def block_cross_site_writes(request: Request, call_next):
+    """CORS alone doesn't stop simple cross-site POST/DELETE requests from being *sent*.
+    Reject state-changing requests whose Origin is another website."""
+    if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+        origin = request.headers.get("origin")
+        if origin and origin != "null" and origin not in ALLOWED_ORIGINS:
+            return Response(status_code=403, content="Cross-site request blocked")
+    return await call_next(request)
 
 ytm = YTMusic()
 
@@ -110,6 +131,19 @@ def sanitize_filename(name: str) -> str:
     return re.sub(r'[\\/*?:"<>|]', "", name).strip()[:120]
 
 
+def join_artists(names) -> str:
+    """Join artist names, dropping duplicates ("A, A, A" -> "A") while keeping order."""
+    if isinstance(names, str):
+        names = names.split(",")
+    seen, out = set(), []
+    for n in names:
+        n = (n or "").strip()
+        if n and n.lower() not in seen:
+            seen.add(n.lower())
+            out.append(n)
+    return ", ".join(out) or "Unknown"
+
+
 def upscale_thumb(url: str) -> str:
     if not url:
         return ""
@@ -150,7 +184,7 @@ async def search(
                         "raw_id": sid,
                         "source": "saavn",
                         "title": s.get("name") or s.get("song") or s.get("title", "Unknown"),
-                        "artist": s.get("primaryArtists") or s.get("primary_artists", "Unknown"),
+                        "artist": join_artists(s.get("primaryArtists") or s.get("primary_artists") or ""),
                         "album": s.get("album", {}).get("name", "") if isinstance(s.get("album"), dict) else str(s.get("album", "")),
                         "duration": int(s.get("duration", 0) or 0),
                         "thumbnail": s.get("image")[-1]["url"] if isinstance(s.get("image"), list) and s.get("image") else str(s.get("image", "")),
@@ -166,7 +200,7 @@ async def search(
                 vid = item.get("videoId")
                 if not vid:
                     continue
-                artists = ", ".join(a["name"] for a in item.get("artists", [])) or "Unknown"
+                artists = join_artists(a["name"] for a in item.get("artists", []))
                 thumbs = item.get("thumbnails", [])
                 thumb = upscale_thumb(thumbs[-1]["url"] if thumbs else "")
                 results.append({
@@ -363,7 +397,13 @@ def list_downloads():
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute("SELECT * FROM downloads ORDER BY added_at DESC").fetchall()
-    return {"downloads": [dict(r) for r in rows if Path(r["filepath"]).exists()]}
+    out = []
+    for r in rows:
+        if Path(r["filepath"]).exists():
+            d = dict(r)
+            d["artist"] = join_artists(d.get("artist") or "")
+            out.append(d)
+    return {"downloads": out}
 
 
 @app.get("/api/local_cover/{tid}")
@@ -439,8 +479,16 @@ async def get_lyrics(title: str, artist: str = ""):
     return {"synced": False, "lyrics": "", "plain": ""}
 
 
+HOME_LANGS = ("English", "Hindi", "Punjabi", "Haryanvi")
+HOME_CACHE_TTL = 15 * 60  # seconds; YouTube Music charts don't change minute to minute
+_home_cache: dict = {}
+_home_locks: dict = {}
+
+
 @app.get("/api/home")
 async def get_home(lang: str = Query("English")):
+    if lang not in HOME_LANGS:
+        lang = "English"
     queries = {
         "English": ("Top English Hits 2026", "New English Pop Releases", "Trending Global Songs"),
         "Hindi": ("Top Hindi Hits 2026", "Bollywood Romantic Hits", "Trending Hindi Songs"),
@@ -469,7 +517,7 @@ async def get_home(lang: str = Query("English")):
                 "raw_id": vid,
                 "source": "ytm",
                 "title": item.get("title", "Unknown"),
-                "artist": ", ".join(a["name"] for a in item.get("artists", [])) or "Unknown",
+                "artist": join_artists(a["name"] for a in item.get("artists", [])),
                 "album": item.get("album", {}).get("name", "") if item.get("album") else "",
                 "duration": item.get("duration_seconds", 0) or 0,
                 "thumbnail": upscale_thumb(thumbs[-1]["url"] if thumbs else ""),
@@ -477,11 +525,25 @@ async def get_home(lang: str = Query("English")):
             })
         return out
 
-    hero_tracks, shelf1, shelf2 = await asyncio.gather(
-        quick_ytm(hero_q, 8),
-        quick_ytm(shelf1_q, 10),
-        quick_ytm(shelf2_q, 10),
-    )
+    # Searching YouTube Music takes 3-7 s, so cache the results per language.
+    # The lock makes simultaneous requests share one search instead of running it several times.
+    lock = _home_locks.setdefault(lang, asyncio.Lock())
+    async with lock:
+        cached = _home_cache.get(lang)
+        if cached and time.monotonic() - cached[0] < HOME_CACHE_TTL:
+            hero_tracks, shelf1, shelf2 = cached[1]
+        else:
+            hero_tracks, shelf1, shelf2 = await asyncio.gather(
+                quick_ytm(hero_q, 8),
+                quick_ytm(shelf1_q, 10),
+                quick_ytm(shelf2_q, 10),
+            )
+            if hero_tracks or shelf1 or shelf2:  # don't cache a failed (empty) search
+                _home_cache[lang] = (time.monotonic(), (hero_tracks, shelf1, shelf2))
+
+    # "downloaded" can change after caching (user downloads/deletes), so refresh it each time
+    for t in (*hero_tracks, *shelf1, *shelf2):
+        t["downloaded"] = get_local_file(t["id"]) is not None
 
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
@@ -603,6 +665,9 @@ def get_stats():
             SELECT track_id as id, title, artist, thumbnail, COUNT(*) as plays
             FROM play_log GROUP BY track_id ORDER BY plays DESC LIMIT 10
         """).fetchall()]
+        for t in top_tracks:
+            if not t.get("thumbnail") and str(t["id"]).startswith("local_"):
+                t["thumbnail"] = f"/api/local_cover/{t['id']}"
         top_artists = [dict(r) for r in conn.execute("""
             SELECT artist, COUNT(*) as plays
             FROM play_log GROUP BY artist ORDER BY plays DESC LIMIT 8
