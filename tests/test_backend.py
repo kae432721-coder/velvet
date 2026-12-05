@@ -155,43 +155,114 @@ def test_home_gets_likely_tracks_ready(client, resolver):
     assert resolver.calls == 3, "already-ready tracks are not looked up again"
 
 
-def test_lookup_order_prefers_last_working_mode(monkeypatch):
-    monkeypatch.setattr(main, "_preferred_attempt", (["mweb"], True))
-    monkeypatch.setattr(main, "_fast_failures", 0)
-    order = main._resolve_attempt_order()
-    assert order[0] == (["mweb"], True)
-    assert (None, True) in order and (None, False) in order
-    monkeypatch.setattr(main, "_fast_failures", main._FAST_MAX_FAILURES)
-    assert all(not fast for _, fast in main._resolve_attempt_order()), "fast mode switches off after repeated failures"
-
-
-def test_fast_lookup_falls_back_to_full(monkeypatch):
-    """If the fast yt-dlp lookup fails, the full lookup still finds the stream."""
-    import asyncio
-
+def _fake_ydl_factory(behaviour, calls):
+    """behaviour: mode name -> ("ok", seconds) | ("fail", msg)"""
     class FakeYDL:
-        def __init__(self, fast):
-            self.fast = fast
+        def __init__(self, client, fast):
+            self.name = main._mode_name(client, fast)
 
         def extract_info(self, url, download=False):
-            if self.fast:
-                raise RuntimeError("fast mode not supported for this video")
-            return {"url": "https://cdn.test/full?expire=9999999999", "http_headers": {"User-Agent": "UA"}}
+            calls.append(self.name)
+            kind, val = behaviour.get(self.name, ("fail", "unsupported"))
+            if kind == "fail":
+                raise RuntimeError(val)
+            time.sleep(val)
+            return {"url": f"https://cdn.test/{self.name.replace(' ', '_')}?expire=9999999999", "http_headers": {}}
+    return lambda client, fast: FakeYDL(client, fast)
 
-    class FakeProbe:
-        def get(self, url, headers=None):
-            class R:
-                status_code = 206
-            return R()
 
+class _OkProbe:
+    def get(self, url, headers=None):
+        class R:
+            status_code = 206
+        return R()
+
+
+def _tuning_reset(monkeypatch, tmp_path):
+    monkeypatch.setattr(main, "_PREF_FILE", tmp_path / "pref.json")
     monkeypatch.setattr(main, "_preferred_attempt", None)
-    monkeypatch.setattr(main, "_fast_failures", 0)
-    monkeypatch.setattr(main, "_ydl", lambda client, fast: FakeYDL(fast))
-    monkeypatch.setattr(main, "_probe_client", lambda: FakeProbe())
+    monkeypatch.setattr(main, "_mode_stats", {})
+    monkeypatch.setattr(main, "_bot_block_until", 0.0)
+    monkeypatch.setattr(main, "_probe_client", lambda: _OkProbe())
+
+
+def test_default_fast_mode_is_never_used():
+    assert (None, True) not in main._all_modes()
+    assert (None, False) in main._all_modes() and (["mweb"], True) in main._all_modes()
+
+
+def test_fast_lookup_falls_back_to_full(monkeypatch, tmp_path):
+    import asyncio
+    _tuning_reset(monkeypatch, tmp_path)
+    calls = []
+    monkeypatch.setattr(main, "_ydl", _fake_ydl_factory({"default full": ("ok", 0)}, calls))
+    monkeypatch.setattr(main, "_preferred_attempt", (["mweb"], True))
     url = asyncio.run(REAL_RESOLVE("ytm_xyz"))
-    assert url == "https://cdn.test/full?expire=9999999999"
+    assert url.endswith("default_full?expire=9999999999")
+    assert calls[0] == "mweb fast" and "default full" in calls
+    assert main._preferred_attempt == (None, False), "the failing main mode is replaced"
+
+
+def test_bot_check_drops_mode_and_pauses_warmups(monkeypatch, tmp_path):
+    import asyncio
+    _tuning_reset(monkeypatch, tmp_path)
+    calls = []
+    behaviour = {"mweb fast": ("fail", "Sign in to confirm you're not a bot"), "default full": ("ok", 0)}
+    monkeypatch.setattr(main, "_ydl", _fake_ydl_factory(behaviour, calls))
+    monkeypatch.setattr(main, "_preferred_attempt", (["mweb"], True))
+    asyncio.run(REAL_RESOLVE("ytm_1"))
+    assert not main._mode_usable((["mweb"], True)), "one bot check is enough to drop a mode"
+    assert main._bot_block_until > time.time() + 60
+    assert not main._warm_allowed(), "background warm-ups pause after a bot check"
+
+
+def test_experiments_only_happen_in_background(monkeypatch, tmp_path):
+    import asyncio
+    _tuning_reset(monkeypatch, tmp_path)
+    calls = []
+    behaviour = {"default full": ("ok", 0.05), "mweb fast": ("ok", 0.0), "mweb full": ("ok", 0.03)}
+    monkeypatch.setattr(main, "_ydl", _fake_ydl_factory(behaviour, calls))
+    monkeypatch.setattr(main, "_preferred_attempt", (None, False))
+    main._mode_stats["default full"] = {"ok": 5, "fail": 0, "avg_ms": 50.0}
+    asyncio.run(REAL_RESOLVE("ytm_click"))            # a click: never experiments
+    assert calls == ["default full"]
+    calls.clear()
+    asyncio.run(REAL_RESOLVE("ytm_bg", explore=True))  # background: tries an untested fast mode first
+    assert calls == ["mweb fast"]
+    assert main._preferred_attempt == (["mweb"], True), "clearly faster mode becomes the main mode"
+
+
+def test_slower_mode_does_not_take_over(monkeypatch, tmp_path):
+    _tuning_reset(monkeypatch, tmp_path)
+    monkeypatch.setattr(main, "_preferred_attempt", (None, False))
+    main._mode_stats["default full"] = {"ok": 5, "fail": 0, "avg_ms": 4000.0}
+    main._note_mode((["mweb"], False), ok=True, ms=3900.0)  # only 2.5 % faster
+    main._maybe_switch_preferred((["mweb"], False))
     assert main._preferred_attempt == (None, False)
-    assert main._fast_failures == 1
+
+
+def test_tuning_survives_restart(monkeypatch, tmp_path):
+    _tuning_reset(monkeypatch, tmp_path)
+    monkeypatch.setattr(main, "_preferred_attempt", (["android_vr"], True))
+    main._mode_stats["mweb fast"] = {"ok": 0, "fail": 2, "avg_ms": None, "last_fail": time.time()}
+    main._save_tuning()
+    pref, modes = main._load_tuning()
+    assert pref == (["android_vr"], True) and modes["mweb fast"]["fail"] == 2
+
+
+def test_dropped_mode_is_retried_after_a_day(monkeypatch, tmp_path):
+    _tuning_reset(monkeypatch, tmp_path)
+    main._mode_stats["mweb fast"] = {"ok": 0, "fail": 2, "avg_ms": None, "last_fail": time.time() - 25 * 3600}
+    assert main._mode_usable((["mweb"], True))
+
+
+def test_warmup_budget_limits_requests(client, resolver, monkeypatch):
+    monkeypatch.setattr(main, "_WARM_BUDGET", 2)
+    for i in range(5):
+        client.post(f"/api/prefetch/ytm_b{i}")
+    assert wait_until(lambda: resolver.calls == 2)
+    time.sleep(0.2)
+    assert resolver.calls == 2
 
 
 def test_ydl_options():
@@ -204,4 +275,4 @@ def test_ydl_options():
 
 def test_health_reports_lookup_stats(client):
     stats = client.get("/api/health").json()["stream_lookups"]
-    assert {"done", "avg_ms", "last_mode", "fast_mode_on", "cached_urls"} <= stats.keys()
+    assert {"done", "avg_ms", "last_mode", "main_mode", "modes", "warmups_paused_s", "cached_urls"} <= stats.keys()

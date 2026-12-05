@@ -96,7 +96,7 @@ class FakeResolver:
         self.calls = 0
         self.version = 0
 
-    async def __call__(self, track_id):
+    async def __call__(self, track_id, explore=False):
         self.calls += 1
         self.version += 1
         return f"https://cdn.test/{track_id}/v{self.version}?expire=9999999999"
@@ -122,6 +122,11 @@ def client(net, resolver, monkeypatch):
     main._stream_cache.clear()
     main._home_cache.clear()
     main._warming.clear()
+    main._warm_times.clear()
+    main._mode_stats.clear()
+    monkeypatch.setattr(main, "_preferred_attempt", None)
+    monkeypatch.setattr(main, "_bot_block_until", 0.0)
+    monkeypatch.setattr(main, "_background_lookups", 0)
     FakeYTMusic.calls.clear()
     monkeypatch.setattr(main, "HAS_SAAVN", False)
     monkeypatch.setattr(main, "ytm", FakeYTMusic())

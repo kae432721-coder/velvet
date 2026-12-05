@@ -233,7 +233,12 @@ def health():
             "last_ms": st["last_ms"],
             "last_attempts": st["last_attempts"],
             "last_mode": st["last_mode"],
-            "fast_mode_on": _fast_failures < _FAST_MAX_FAILURES,
+            "main_mode": _mode_name(*_preferred_attempt) if _preferred_attempt else None,
+            "modes": {k: {"ok": v["ok"], "fail": v["fail"], "avg_ms": round(v["avg_ms"]) if v["avg_ms"] else None,
+                  "usable": _mode_usable(_mode_from_name(k))}
+              for k, v in _mode_stats.items()},
+            "warmups_paused_s": max(0, round(_bot_block_until - time.time())),
+            "warmups_last_10min": len(_warm_times),
             "cached_urls": len(_stream_cache._d),
             "warming_now": len(_warming),
         },
@@ -323,32 +328,54 @@ async def _run_search(q: str, source: str, limit: int) -> list:
 # ---------- yt-dlp lookup tuning ----------
 # A lookup is: fetch YouTube's player data -> pick the best audio format -> check the CDN accepts it.
 # "fast" mode skips the watch-page download, client-config requests and DASH/HLS manifests, which
-# Velvet doesn't need for a single audio URL. If fast mode ever fails, the full lookup runs as a
-# fallback, and fast mode switches itself off after repeated failures.
+# Velvet doesn't need for a single audio URL. If fast mode fails, the full lookup runs as a fallback.
+#
+# Each (client, fast/full) combination is a "mode". The server tracks how fast and reliable every mode
+# is, uses the best one for your clicks, and occasionally tries an untested/slower-looking mode during
+# BACKGROUND warm-ups only, so you never wait for an experiment. A mode that fails twice (or hits
+# YouTube's "confirm you're not a bot" check) is dropped, and a bot check also pauses background
+# warm-ups for a while so Velvet doesn't look like a bot.
 _YT_CLIENTS = [None, ["mweb"], ["android_vr"]]
-_FAST_MAX_FAILURES = 4
+_MODE_MAX_FAILS = 2
+_EXPLORE_EVERY = 6           # one experiment per this many background lookups
+_SWITCH_IF_FASTER = 0.8      # switch the main mode when another averages 20 % faster
+_BOT_COOLDOWN = 15 * 60      # seconds to pause background warm-ups after a bot check
 _PREF_FILE = DB_PATH.parent / "velvet_ytdlp_pref.json"  # remembers the working mode across restarts
 
 
-def _load_preferred_attempt():
+_MODE_RETRY_AFTER = 24 * 3600  # a dropped mode gets another chance after a day
+
+
+def _load_tuning():
     try:
         import json
         d = json.loads(_PREF_FILE.read_text())
-        return (d.get("client"), bool(d.get("fast")))
+        pref = (d.get("client"), bool(d.get("fast"))) if "client" in d else None
+        return pref, dict(d.get("modes") or {})
     except Exception:
-        return None
+        return None, {}
 
 
-def _save_preferred_attempt(attempt):
+def _save_tuning():
     try:
         import json
-        _PREF_FILE.write_text(json.dumps({"client": attempt[0], "fast": attempt[1]}))
+        pref = _preferred_attempt
+        _PREF_FILE.write_text(json.dumps({
+            **({"client": pref[0], "fast": pref[1]} if pref else {}),
+            "modes": _mode_stats,
+        }))
     except Exception:
         pass
 
 
-_preferred_attempt = _load_preferred_attempt()  # (client, fast) that worked last time; tried first next time
-_fast_failures = 0
+def _save_preferred_attempt(_attempt=None):
+    _save_tuning()
+
+
+# best known mode (tried first for every click) + per-mode stats, kept across restarts
+_preferred_attempt, _mode_stats = _load_tuning()
+_bot_block_until = 0.0
+_background_lookups = 0
 _thread_state = threading.local()  # yt-dlp objects aren't thread-safe, so one set per worker thread
 _resolve_stats = {"count": 0, "failures": 0, "total_ms": 0.0, "last_ms": None, "last_attempts": None, "last_mode": None}
 
@@ -392,17 +419,77 @@ def _probe_client() -> httpx.Client:
     return c
 
 
-def _resolve_attempt_order() -> list:
-    fast_ok = _fast_failures < _FAST_MAX_FAILURES
-    order = []
-    for client in _YT_CLIENTS:
-        if fast_ok:
-            order.append((client, True))
-        order.append((client, False))
+def _mode_name(client, fast) -> str:
+    return f"{(client or ['default'])[0]} {'fast' if fast else 'full'}"
+
+
+def _mode_usable(mode) -> bool:
+    st = _mode_stats.get(_mode_name(*mode))
+    if not st or st["fail"] < _MODE_MAX_FAILS or st["ok"] > st["fail"] * 3:
+        return True
+    return time.time() - st.get("last_fail", 0) > _MODE_RETRY_AFTER
+
+
+def _note_mode(mode, ok: bool, ms: float = 0.0, bot: bool = False):
+    st = _mode_stats.setdefault(_mode_name(*mode), {"ok": 0, "fail": 0, "avg_ms": None})
+    if ok:
+        st["ok"] += 1
+        # moving average, so one slow lookup doesn't dominate
+        st["avg_ms"] = ms if st["avg_ms"] is None else 0.7 * st["avg_ms"] + 0.3 * ms
+    else:
+        if st["fail"] >= _MODE_MAX_FAILS and time.time() - st.get("last_fail", 0) > _MODE_RETRY_AFTER:
+            st["fail"] = 0  # this was its retry after a day: start counting afresh
+        st["fail"] += _MODE_MAX_FAILS if bot else 1
+        st["last_fail"] = time.time()
+    if not ok or st["ok"] <= 3 or st["ok"] % 10 == 0:
+        _save_tuning()  # write occasionally, not on every lookup
+
+
+def _all_modes() -> list:
+    # The default (web) client needs the watch page YouTube's bot check relies on, so skipping it
+    # ("default fast") triggered "Sign in to confirm you're not a bot" on your machine. Never use it.
+    return [(c, f) for c in _YT_CLIENTS for f in (True, False) if c is not None or not f]
+
+
+def _mode_from_name(name: str):
+    client, kind = name.split()
+    return (None if client == "default" else [client], kind == "fast")
+
+
+def _resolve_attempt_order(explore: bool = False) -> list:
+    usable = [m for m in _all_modes() if _mode_usable(m)]
+    # full lookups are the safety net: keep them at the end even if they failed before
+    order = usable + [m for m in _all_modes() if m not in usable and not m[1]]
     if _preferred_attempt in order:
         order.remove(_preferred_attempt)
         order.insert(0, _preferred_attempt)
+    if explore:
+        untested = [m for m in usable if _mode_name(*m) not in _mode_stats and m != _preferred_attempt]
+        if untested:
+            # prefer trying fast modes first: they're the ones that can be quicker
+            candidate = sorted(untested, key=lambda m: not m[1])[0]
+            order.remove(candidate)
+            order.insert(0, candidate)
     return order
+
+
+def _maybe_switch_preferred(mode):
+    """Make `mode` the main mode if it's clearly faster than the current one (or there is none)."""
+    global _preferred_attempt
+    if mode == _preferred_attempt:
+        return
+    cur = _mode_stats.get(_mode_name(*_preferred_attempt)) if _preferred_attempt else None
+    new = _mode_stats.get(_mode_name(*mode))
+    if (not cur or not cur["avg_ms"] or not _mode_usable(_preferred_attempt)
+            or (new and new["avg_ms"] is not None and new["avg_ms"] < cur["avg_ms"] * _SWITCH_IF_FASTER)):
+        _preferred_attempt = mode
+        _save_preferred_attempt(mode)
+        print(f"[resolve] main mode is now: {_mode_name(*mode)}")
+
+
+def _is_bot_check(err: Exception) -> bool:
+    msg = str(err).lower()
+    return "not a bot" in msg or "confirm you" in msg or "sign in to confirm" in msg
 
 
 def _record_resolve(t0: float, attempts: int, client, fast, failed: bool = False):
@@ -414,11 +501,11 @@ def _record_resolve(t0: float, attempts: int, client, fast, failed: bool = False
         return
     st["count"] += 1
     st["total_ms"] += ms
-    st["last_mode"] = f"{(client or ['default'])[0]}{' fast' if fast else ' full'}"
+    st["last_mode"] = _mode_name(client, fast)
     print(f"[resolve] {ms:.0f} ms via {st['last_mode']} ({attempts} attempt{'s' if attempts > 1 else ''})")
 
 
-async def resolve_stream_url(track_id: str) -> str:
+async def resolve_stream_url(track_id: str, explore: bool = False) -> str:
     if track_id.startswith("saavn_") and HAS_SAAVN:
         raw_id = track_id.replace("saavn_", "", 1)
         async with JioSaavnClient() as client:
@@ -435,11 +522,12 @@ async def resolve_stream_url(track_id: str) -> str:
         vid = track_id.replace("ytm_", "", 1)
 
         def extract():
-            global _preferred_attempt, _fast_failures
+            global _bot_block_until
             t0 = time.perf_counter()
-            attempts = _resolve_attempt_order()
+            attempts = _resolve_attempt_order(explore=explore)
             last_err = None
             for n, (client, fast) in enumerate(attempts, 1):
+                t_mode = time.perf_counter()
                 try:
                     info = _ydl(client, fast).extract_info(f"https://music.youtube.com/watch?v={vid}", download=False)
                     url = info.get("url") if info else None
@@ -450,20 +538,21 @@ async def resolve_stream_url(track_id: str) -> str:
                     pr = _probe_client().get(url, headers={**hdrs, "Range": "bytes=0-1"})
                     if pr.status_code not in (200, 206):
                         raise RuntimeError(f"CDN returned HTTP {pr.status_code}")
-                    if _preferred_attempt != (client, fast):
-                        _preferred_attempt = (client, fast)
-                        _save_preferred_attempt(_preferred_attempt)
-                    if fast:
-                        _fast_failures = 0
+                    _note_mode((client, fast), ok=True, ms=(time.perf_counter() - t_mode) * 1000)
+                    _maybe_switch_preferred((client, fast))
                     if not hasattr(resolve_stream_url, "headers"):
                         resolve_stream_url.headers = {}
                     resolve_stream_url.headers[url] = hdrs
                     _record_resolve(t0, n, client, fast)
                     return url
                 except Exception as e:
-                    last_err = f"{(client or ['default'])[0]}{' fast' if fast else ''}: {e}"
-                    if fast:
-                        _fast_failures += 1
+                    bot = _is_bot_check(e)
+                    last_err = f"{_mode_name(client, fast)}: {e}"
+                    _note_mode((client, fast), ok=False, bot=bot)
+                    if bot:
+                        _bot_block_until = time.time() + _BOT_COOLDOWN
+                        print(f"[resolve] YouTube bot check on {_mode_name(client, fast)}; "
+                              f"dropping that mode and pausing background warm-ups for {_BOT_COOLDOWN // 60} min")
             _record_resolve(t0, len(attempts), None, None, failed=True)
             raise HTTPException(status_code=502, detail=f"Stream unavailable: {last_err}")
 
@@ -487,7 +576,7 @@ def _stream_url_ttl(url: str) -> float:
     return 30 * 60
 
 
-async def get_stream_source(track_id: str, force: bool = False):
+async def get_stream_source(track_id: str, force: bool = False, background: bool = False):
     """Return (url, headers) for a track, resolving at most once even if several requests arrive together."""
     if not force:
         hit = _stream_cache.get(track_id)
@@ -499,7 +588,13 @@ async def get_stream_source(track_id: str, force: bool = False):
             hit = _stream_cache.get(track_id)
             if hit:  # another request resolved it while we waited
                 return hit
-        url = await resolve_stream_url(track_id)
+        if background:
+            global _background_lookups
+            _background_lookups += 1
+            explore = _background_lookups % _EXPLORE_EVERY == 1  # 1st, 7th, 13th ... background lookup
+            url = await resolve_stream_url(track_id, explore=explore) if explore else await resolve_stream_url(track_id)
+        else:
+            url = await resolve_stream_url(track_id)
         stash = getattr(resolve_stream_url, "headers", {})
         headers = dict(stash.pop(url, None) or {"User-Agent": "Mozilla/5.0"})
         _stream_cache.set(track_id, (url, headers), ttl=_stream_url_ttl(url))
@@ -512,6 +607,18 @@ async def get_stream_source(track_id: str, force: bool = False):
 _warm_sem = asyncio.Semaphore(2)
 _warming: set = set()
 _WARM_MAX_PENDING = 24
+_WARM_BUDGET = 30            # at most this many background lookups ...
+_WARM_WINDOW = 10 * 60       # ... per 10 minutes, to keep request volume to YouTube modest
+_warm_times: list = []
+
+
+def _warm_allowed() -> bool:
+    now = time.time()
+    if now < _bot_block_until:
+        return False
+    while _warm_times and now - _warm_times[0] > _WARM_WINDOW:
+        _warm_times.pop(0)
+    return len(_warm_times) < _WARM_BUDGET
 
 
 def warm_streams(track_ids, limit: int):
@@ -524,6 +631,9 @@ def warm_streams(track_ids, limit: int):
         picked += 1
         if tid in _warming or _stream_cache.get(tid) or get_local_file(tid):
             continue
+        if not _warm_allowed():
+            break
+        _warm_times.append(time.time())
         _warming.add(tid)
         task = asyncio.create_task(_warm_one(tid))
         _background_tasks.add(task)
@@ -533,8 +643,8 @@ def warm_streams(track_ids, limit: int):
 async def _warm_one(tid: str):
     try:
         async with _warm_sem:
-            if not _stream_cache.get(tid):
-                await get_stream_source(tid)
+            if not _stream_cache.get(tid) and time.time() >= _bot_block_until:
+                await get_stream_source(tid, background=True)
     except Exception as e:
         print(f"[warm] {tid}: {e}")
     finally:
