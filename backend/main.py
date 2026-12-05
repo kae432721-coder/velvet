@@ -47,6 +47,23 @@ app.add_middleware(
 )
 
 
+# A website can point its own domain at 127.0.0.1 ("DNS rebinding") and then read this server as if it
+# were the same site. Rejecting requests whose Host isn't this computer blocks that.
+ALLOWED_HOSTS = {
+    "127.0.0.1", "localhost", "[::1]",
+    *[h.strip().lower() for h in os.environ.get("VELVET_ALLOWED_HOSTS", "").split(",") if h.strip()],
+}
+
+
+@app.middleware("http")
+async def only_local_hosts(request: Request, call_next):
+    host = (request.headers.get("host") or "").lower()
+    hostname = host.rsplit(":", 1)[0] if not host.startswith("[") else host.split("]")[0] + "]"
+    if hostname not in ALLOWED_HOSTS:
+        return Response(status_code=400, content="Unknown host")
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def block_cross_site_writes(request: Request, call_next):
     """CORS alone doesn't stop simple cross-site POST/DELETE requests from being *sent*.
@@ -58,6 +75,15 @@ async def block_cross_site_writes(request: Request, call_next):
     return await call_next(request)
 
 ytm = YTMusic()
+_yt_local = threading.local()
+
+
+def _yt() -> YTMusic:
+    """A YTMusic client for the current thread; reusing it avoids re-creating sessions on every call."""
+    client = getattr(_yt_local, "client", None)
+    if client is None:
+        client = _yt_local.client = type(ytm)()
+    return client
 
 
 class TTLCache:
@@ -112,6 +138,13 @@ async def _close_http_client():
 
 def init_db():
     with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("""
+            CREATE TABLE IF NOT EXISTS cover_cache (
+                tid TEXT PRIMARY KEY,
+                url TEXT,
+                fetched_at REAL
+            )
+        """)
         conn.execute("""
             CREATE TABLE IF NOT EXISTS lyrics_cache (
                 key TEXT PRIMARY KEY,
@@ -186,6 +219,23 @@ def init_db():
 
 
 init_db()
+
+
+def remove_duplicate_downloads():
+    """A folder scan used to re-add Velvet's own downloads as "local" songs without covers, so they
+    appeared twice. Keep the original entry (it has the cover); drop only the duplicate row, never the file."""
+    try:
+        with sqlite3.connect(DB_PATH) as conn:
+            conn.execute("""
+                DELETE FROM downloads
+                WHERE source = 'local'
+                  AND filepath IN (SELECT filepath FROM downloads WHERE source != 'local')
+            """)
+    except sqlite3.OperationalError:
+        pass  # brand-new database: tables are created on first use
+
+
+remove_duplicate_downloads()
 
 
 def sanitize_filename(name: str) -> str:
@@ -804,6 +854,8 @@ def delete_download(track_id: str):
         local_path.unlink()
     with sqlite3.connect(DB_PATH) as conn:
         conn.execute("DELETE FROM downloads WHERE id = ?", (track_id,))
+        if local_path:  # other entries for the same file would now point at nothing
+            conn.execute("DELETE FROM downloads WHERE filepath = ?", (str(local_path),))
     return {"status": "deleted", "id": track_id}
 
 
@@ -844,37 +896,76 @@ def list_downloads():
     with sqlite3.connect(DB_PATH) as conn:
         conn.row_factory = sqlite3.Row
         rows = conn.execute("SELECT * FROM downloads ORDER BY added_at DESC").fetchall()
-    out = []
-    for r in rows:
-        if Path(r["filepath"]).exists():
-            d = dict(r)
-            d["artist"] = join_artists(d.get("artist") or "")
-            out.append(d)
+    out, seen_paths = [], set()
+    # non-local entries first, so if a file is listed twice the one with the cover wins
+    for r in sorted(rows, key=lambda r: r["source"] == "local"):
+        path = r["filepath"]
+        if path in seen_paths or not Path(path).exists():
+            continue
+        seen_paths.add(path)
+        d = dict(r)
+        d["artist"] = join_artists(d.get("artist") or "")
+        if not d.get("thumbnail"):
+            d["thumbnail"] = f"/api/local_cover/{d['id']}"  # embedded art, or looked up online
+        out.append(d)
+    order = {r["id"]: i for i, r in enumerate(rows)}
+    out.sort(key=lambda d: order[d["id"]])  # back to newest-first
     return {"downloads": out}
+
+
+COVER_MISS_TTL = 7 * 24 * 3600  # songs with no cover online are re-checked weekly
+
+
+def _embedded_cover(filepath: str):
+    from mutagen import File as _MF
+    audio = _MF(filepath)
+    if audio and audio.tags:
+        if "covr" in audio.tags and audio.tags["covr"]:
+            cov = bytes(audio.tags["covr"][0])
+            return cov, ("image/png" if cov[:8].startswith(b"\x89PNG") else "image/jpeg")
+        for k, v in audio.tags.items():
+            if k.startswith("APIC"):
+                return v.data, (v.mime or "image/jpeg")
+    return None
+
+
+def _lookup_cover_online(title: str, artist: str) -> str:
+    query = f"{title} {artist}" if artist and artist != "Local File" else title
+    for item in _yt().search(query, filter="songs", limit=1) or []:
+        thumbs = item.get("thumbnails") or []
+        if thumbs:
+            return upscale_thumb(thumbs[-1]["url"])
+    return ""
 
 
 @app.get("/api/local_cover/{tid}")
 async def get_local_cover(tid: str):
-    from fastapi.responses import Response
-    from pathlib import Path
-    import sqlite3
-    db = DB_PATH
-    if db:
-        with sqlite3.connect(db) as c:
-            row = c.execute("SELECT filepath FROM downloads WHERE id = ?", (tid,)).fetchone()
-        if row and row[0] and Path(row[0]).exists():
-            try:
-                from mutagen import File as _MF; audio = _MF(row[0])
-                if audio and audio.tags:
-                    if "covr" in audio.tags and audio.tags["covr"]:
-                        cov = bytes(audio.tags["covr"][0])
-                        mime = "image/png" if cov[:8].startswith(b"\x89PNG") else "image/jpeg"
-                        return Response(content=cov, media_type=mime)
-                    for k, v in audio.tags.items():
-                        if k.startswith("APIC"):
-                            return Response(content=v.data, media_type=v.mime or "image/jpeg")
-            except Exception:
-                pass
+    with sqlite3.connect(DB_PATH) as c:
+        row = c.execute("SELECT filepath, title, artist FROM downloads WHERE id = ?", (tid,)).fetchone()
+        cached = c.execute("SELECT url, fetched_at FROM cover_cache WHERE tid = ?", (tid,)).fetchone()
+    if not row:
+        return Response(status_code=404)
+    filepath, title, artist = row
+    if filepath and Path(filepath).exists():
+        try:
+            found = await asyncio.to_thread(_embedded_cover, filepath)
+            if found:
+                return Response(content=found[0], media_type=found[1], headers={"Cache-Control": "public, max-age=86400"})
+        except Exception:
+            pass
+    # No artwork inside the file: find the song on YouTube Music once and remember its cover
+    if cached and (cached[0] or time.time() - cached[1] < COVER_MISS_TTL):
+        url = cached[0]
+    else:
+        try:
+            url = await asyncio.to_thread(_lookup_cover_online, title or Path(filepath).stem, artist or "")
+        except Exception:
+            url = ""
+        with sqlite3.connect(DB_PATH) as c:
+            c.execute("INSERT OR REPLACE INTO cover_cache (tid, url, fetched_at) VALUES (?, ?, ?)", (tid, url, time.time()))
+    if url:
+        from fastapi.responses import RedirectResponse
+        return RedirectResponse(url, status_code=302, headers={"Cache-Control": "public, max-age=86400"})
     return Response(status_code=404)
 
 
@@ -1181,19 +1272,38 @@ def get_stats():
     }
 
 
+# Only album-art hosts. Without this list the endpoint would fetch ANY address it was given,
+# including other devices and admin pages on your home network.
+IMAGE_HOSTS = ("ytimg.com", "googleusercontent.com", "ggpht.com", "saavncdn.com", "jiosaavn.com")
+IMAGE_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _is_allowed_image_url(url: str) -> bool:
+    from urllib.parse import urlparse
+    try:
+        u = urlparse(url)
+    except ValueError:
+        return False
+    host = (u.hostname or "").lower()
+    return u.scheme == "https" and any(host == h or host.endswith("." + h) for h in IMAGE_HOSTS)
+
+
 @app.get("/api/image-proxy")
 async def image_proxy(url: str = Query(...)):
+    if not _is_allowed_image_url(url):
+        raise HTTPException(status_code=400, detail="Only album art from music services can be loaded")
     try:
-        async with httpx.AsyncClient(follow_redirects=True, timeout=10.0) as client:
-            r = await client.get(url, headers={"User-Agent": "Mozilla/5.0"})
-            r.raise_for_status()
-            return Response(
-                content=r.content,
-                media_type=r.headers.get("content-type", "image/jpeg"),
-                headers={"Cache-Control": "public, max-age=86400"},
-            )
+        r = await http().get(url, headers={"User-Agent": "Mozilla/5.0"}, follow_redirects=False, timeout=10.0)
+        if r.status_code != 200 or not r.headers.get("content-type", "").startswith("image/"):
+            raise HTTPException(status_code=502, detail="That address didn't return an image")
+        if len(r.content) > IMAGE_MAX_BYTES:
+            raise HTTPException(status_code=502, detail="Image too large")
+        return Response(content=r.content, media_type=r.headers["content-type"],
+                        headers={"Cache-Control": "public, max-age=86400"})
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=502, detail=str(e))
+        raise HTTPException(status_code=502, detail=f"Couldn't load the image: {e}")
 
 
 @app.post("/api/scan-local")
@@ -1206,13 +1316,17 @@ def scan_local_folder(payload: dict):
         raise HTTPException(status_code=400, detail=f"Folder not found: {folder}")
 
     exts = {".mp3", ".m4a", ".flac", ".wav", ".ogg", ".opus"}
-    added = 0
+    added = skipped = 0
 
     with sqlite3.connect(DB_PATH) as conn:
+        known = {fp: tid for tid, fp in conn.execute("SELECT id, filepath FROM downloads")}
         for file_path in folder.rglob("*"):
             if not file_path.is_file() or file_path.suffix.lower() not in exts:
                 continue
             tid = "local_" + hashlib.md5(str(file_path).encode()).hexdigest()[:12]
+            if known.get(str(file_path), tid) != tid:
+                skipped += 1  # already in Velvet (e.g. a song downloaded through the app)
+                continue
             title = file_path.stem
             artist = "Local File"
             album = file_path.parent.name
@@ -1237,7 +1351,7 @@ def scan_local_folder(payload: dict):
             )
             added += 1
 
-    return {"status": "ok", "scanned_folder": str(folder), "files_indexed": added}
+    return {"status": "ok", "scanned_folder": str(folder), "files_indexed": added, "already_known": skipped}
 
 
 if FRONTEND_DIR.exists():

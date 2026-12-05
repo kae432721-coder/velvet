@@ -1172,7 +1172,12 @@ document.getElementById("scanLocalBtn")?.addEventListener("click", async () => {
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Scan failed");
-    btn.textContent = `Indexed ${data.files_indexed}`;
+    btn.textContent = "Scan folder";
+    const added = data.files_indexed, known = data.already_known || 0;
+    if (typeof toast === "function") {
+      toast(added ? `Added ${added} song${added === 1 ? "" : "s"}${known ? ` (${known} ${known === 1 ? "was" : "were"} already in Velvet)` : ""}`
+                  : known ? `No new songs: all ${known} ${known === 1 ? "is" : "are"} already in Velvet` : "No music files found in that folder");
+    }
     loadDownloads();
     setTimeout(() => { btn.textContent = "Scan Folder"; }, 2500);
   } catch (err) {

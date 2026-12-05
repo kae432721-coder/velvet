@@ -331,3 +331,76 @@ def test_open_folder_only_opens_velvet_locations(client, monkeypatch):
     assert opened[-1] == (str(main.MUSIC_DIR), False)
     assert client.post("/api/open-folder?track_id=ytm_not_downloaded").status_code == 404
     assert client.post("/api/open-folder", headers={"Origin": "https://evil.example"}).status_code == 403
+
+
+# ---------- safety & downloads housekeeping ----------
+
+def test_requests_for_other_hosts_are_refused(client):
+    """DNS rebinding: a website pointing its own domain at 127.0.0.1 must not reach the API."""
+    assert client.get("/api/health", headers={"Host": "evil.example:8000"}).status_code == 400
+    assert client.get("/api/health", headers={"Host": "127.0.0.1:8000"}).status_code == 200
+    assert client.get("/api/health", headers={"Host": "localhost:8000"}).status_code == 200
+
+
+def test_image_proxy_only_fetches_album_art(client):
+    for bad in ("http://192.168.1.1/admin", "https://evil.example/x.png", "file:///etc/passwd",
+                "https://i.ytimg.com.evil.example/x.jpg", "http://i.ytimg.com/vi/x/hq.jpg"):
+        assert client.get("/api/image-proxy", params={"url": bad}).status_code == 400, bad
+    assert main._is_allowed_image_url("https://i.ytimg.com/vi/abc/hqdefault.jpg")
+    assert main._is_allowed_image_url("https://lh3.googleusercontent.com/abc=w544-h544")
+    assert main._is_allowed_image_url("https://c.saavncdn.com/123/cover.jpg")
+
+
+def _add_download(conn, tid, source, path, thumb=""):
+    conn.execute("INSERT OR REPLACE INTO downloads (id, source, title, artist, album, duration, thumbnail, filepath) "
+                 "VALUES (?, ?, 'T', 'A', '', 0, ?, ?)", (tid, source, thumb, str(path)))
+
+
+def test_duplicate_downloads_are_merged(client, tmp_path):
+    import sqlite3
+    song = tmp_path / "Song.m4a"; song.write_bytes(b"x")
+    with sqlite3.connect(main.DB_PATH) as conn:
+        _add_download(conn, "ytm_abc", "ytm", song, "https://i.ytimg.com/vi/abc/hq.jpg")
+        _add_download(conn, "local_123", "local", song)
+    rows = client.get("/api/downloads").json()["downloads"]
+    assert [r["id"] for r in rows] == ["ytm_abc"], "the copy without a cover is hidden"
+    main.remove_duplicate_downloads()
+    with sqlite3.connect(main.DB_PATH) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM downloads").fetchone()[0] == 1
+    assert song.exists(), "cleaning duplicates never deletes the file"
+
+
+def test_folder_scan_skips_songs_velvet_already_has(client, tmp_path):
+    import sqlite3
+    song = tmp_path / "Song.m4a"; song.write_bytes(b"x")
+    new = tmp_path / "Other.mp3"; new.write_bytes(b"x")
+    with sqlite3.connect(main.DB_PATH) as conn:
+        _add_download(conn, "ytm_abc", "ytm", song, "https://i.ytimg.com/vi/abc/hq.jpg")
+    res = client.post("/api/scan-local", json={"path": str(tmp_path)}).json()
+    assert res["files_indexed"] == 1 and res["already_known"] == 1
+
+
+def test_local_song_without_artwork_gets_a_cover_from_youtube_music(client, tmp_path):
+    import sqlite3
+    song = tmp_path / "Night Changes.m4a"; song.write_bytes(b"not really audio")
+    with sqlite3.connect(main.DB_PATH) as conn:
+        _add_download(conn, "local_nc", "local", song)
+    listed = client.get("/api/downloads").json()["downloads"][0]
+    assert listed["thumbnail"] == "/api/local_cover/local_nc"
+    r = client.get("/api/local_cover/local_nc", follow_redirects=False)
+    assert r.status_code == 302 and "w544-h544" in r.headers["location"]
+    FakeYTMusic.calls.clear()
+    client.get("/api/local_cover/local_nc", follow_redirects=False)
+    assert FakeYTMusic.calls == [], "the cover is looked up once, then remembered"
+
+
+def test_deleting_a_song_removes_every_entry_for_that_file(client, tmp_path):
+    import sqlite3
+    song = tmp_path / "Song.m4a"; song.write_bytes(b"x")
+    with sqlite3.connect(main.DB_PATH) as conn:
+        _add_download(conn, "ytm_abc", "ytm", song)
+        _add_download(conn, "local_123", "local", song)
+    client.delete("/api/downloads/ytm_abc")
+    with sqlite3.connect(main.DB_PATH) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM downloads").fetchone()[0] == 0
+    assert not song.exists()

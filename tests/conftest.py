@@ -19,6 +19,7 @@ sys.path.insert(0, str(ROOT))
 _tmp = Path(tempfile.mkdtemp(prefix="velvet-tests-"))
 os.environ["VELVET_DB"] = str(_tmp / "test.db")
 os.environ["VELVET_MUSIC_DIR"] = str(_tmp / "music")
+os.environ["VELVET_ALLOWED_HOSTS"] = "testserver"  # the test client's Host header
 
 
 class FakeYTMusic:
