@@ -221,6 +221,32 @@ def init_db():
 init_db()
 
 
+def migrate_playlist_positions():
+    """Playlists used to be shown newest-first with no way to reorder. Add a position column,
+    filled so the current order stays exactly as it was."""
+    with sqlite3.connect(DB_PATH) as conn:
+        cols = [r[1] for r in conn.execute("PRAGMA table_info(playlist_tracks)")]
+        if cols and "position" not in cols:
+            conn.execute("ALTER TABLE playlist_tracks ADD COLUMN position INTEGER")
+            for (pid,) in conn.execute("SELECT DISTINCT playlist_id FROM playlist_tracks").fetchall():
+                ids = [r[0] for r in conn.execute(
+                    "SELECT track_id FROM playlist_tracks WHERE playlist_id = ? ORDER BY added_at DESC", (pid,))]
+                for pos, tid in enumerate(ids):
+                    conn.execute("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?", (pos, pid, tid))
+
+
+migrate_playlist_positions()
+
+
+def forget_lyrics_misses():
+    """Lyrics now have a second source (YouTube Music). Songs that found nothing before get a fresh try."""
+    with sqlite3.connect(DB_PATH) as conn:
+        conn.execute("DELETE FROM lyrics_cache WHERE COALESCE(lyrics, '') = '' AND COALESCE(plain, '') = ''")
+
+
+forget_lyrics_misses()
+
+
 def remove_duplicate_downloads():
     """A folder scan used to re-add Velvet's own downloads as "local" songs without covers, so they
     appeared twice. Keep the original entry (it has the cover); drop only the duplicate row, never the file."""
@@ -916,6 +942,96 @@ async def get_radio(track_id: str, title: str = "", artist: str = "", limit: int
     return {"seed": track_id, "tracks": with_flags}
 
 
+_browse_cache = TTLCache(ttl=60 * 60, maxsize=100)
+
+
+def _best_thumb(item: dict) -> str:
+    thumbs = item.get("thumbnails") or item.get("thumbnail") or []
+    if isinstance(thumbs, dict):
+        thumbs = thumbs.get("thumbnails", [])
+    return upscale_thumb(thumbs[-1]["url"]) if thumbs else ""
+
+
+@app.get("/api/search/artists")
+async def search_artists(q: str = Query(..., min_length=1), limit: int = Query(8, ge=1, le=20)):
+    key = ("artists", q.strip().lower(), limit)
+    if (hit := _browse_cache.get(key)) is not None:
+        return {"results": hit}
+    res = await asyncio.to_thread(lambda: _yt().search(q, filter="artists", limit=limit))
+    out = [{"id": a["browseId"], "name": a.get("artist") or a.get("title") or "Unknown", "thumbnail": _best_thumb(a)}
+           for a in (res or []) if a.get("browseId")][:limit]
+    if out:
+        _browse_cache.set(key, out)
+    return {"results": out}
+
+
+@app.get("/api/search/albums")
+async def search_albums(q: str = Query(..., min_length=1), limit: int = Query(8, ge=1, le=20)):
+    key = ("albums", q.strip().lower(), limit)
+    if (hit := _browse_cache.get(key)) is not None:
+        return {"results": hit}
+    res = await asyncio.to_thread(lambda: _yt().search(q, filter="albums", limit=limit))
+    out = [{"id": a["browseId"], "title": a.get("title", "Unknown"),
+            "artist": join_artists(x.get("name", "") for x in (a.get("artists") or [])),
+            "year": a.get("year") or "", "thumbnail": _best_thumb(a)}
+           for a in (res or []) if a.get("browseId")][:limit]
+    if out:
+        _browse_cache.set(key, out)
+    return {"results": out}
+
+
+@app.get("/api/artist/{browse_id}")
+async def artist_page(browse_id: str):
+    if (hit := _browse_cache.get(("artist", browse_id))) is not None:
+        return hit
+    try:
+        a = await asyncio.to_thread(lambda: _yt().get_artist(browse_id))
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Couldn't load that artist: {e}")
+    songs = [t for t in (_track_from_ytm(i) for i in ((a.get("songs") or {}).get("results") or [])) if t]
+    albums = [{"id": x["browseId"], "title": x.get("title", ""), "year": x.get("year") or "", "thumbnail": _best_thumb(x)}
+              for x in ((a.get("albums") or {}).get("results") or []) if x.get("browseId")]
+    singles = [{"id": x["browseId"], "title": x.get("title", ""), "year": x.get("year") or "", "thumbnail": _best_thumb(x)}
+               for x in ((a.get("singles") or {}).get("results") or []) if x.get("browseId")]
+    page = {"id": browse_id, "name": a.get("name", "Unknown"), "thumbnail": _best_thumb(a),
+            "description": (a.get("description") or "")[:400], "songs": songs, "albums": albums + singles}
+    _browse_cache.set(("artist", browse_id), page)
+    return page
+
+
+@app.get("/api/album/{browse_id}")
+async def album_page(browse_id: str):
+    if (hit := _browse_cache.get(("album", browse_id))) is not None:
+        return hit
+    try:
+        a = await asyncio.to_thread(lambda: _yt().get_album(browse_id))
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=f"Couldn't load that album: {e}")
+    cover = _best_thumb(a)
+    tracks = []
+    for i in a.get("tracks") or []:
+        t = _track_from_ytm(i)
+        if t:
+            t["thumbnail"] = t["thumbnail"] or cover   # album tracks share the album cover
+            t["album"] = t["album"] or a.get("title", "")
+            tracks.append(t)
+    page = {"id": browse_id, "title": a.get("title", "Unknown"),
+            "artist": join_artists(x.get("name", "") for x in (a.get("artists") or [])),
+            "year": a.get("year") or "", "thumbnail": cover, "tracks": tracks}
+    _browse_cache.set(("album", browse_id), page)
+    return page
+
+
+@app.get("/api/artist-by-name")
+async def artist_by_name(name: str = Query(..., min_length=1)):
+    """Used when you click an artist's name: finds their page from the (first) name."""
+    first = name.split(",")[0].split("&")[0].strip()
+    res = (await search_artists(first, 1))["results"]
+    if not res:
+        raise HTTPException(status_code=404, detail=f"Couldn't find {first} on YouTube Music")
+    return res[0]
+
+
 _for_you_cache = TTLCache(ttl=20 * 60, maxsize=4)
 
 
@@ -1191,8 +1307,37 @@ async def get_local_cover(tid: str):
     return Response(status_code=404)
 
 
+def _youtube_music_lyrics(title: str, artist: str, track_id: str = "") -> Optional[dict]:
+    yt = _yt()
+    vid = track_id[4:] if track_id.startswith("ytm_") else None
+    if not vid:
+        query = f"{title} {artist}" if artist and artist != "Local File" else title
+        found = yt.search(query, filter="songs", limit=1) or []
+        vid = found[0].get("videoId") if found else None
+    if not vid:
+        return None
+    browse_id = (yt.get_watch_playlist(videoId=vid, limit=1) or {}).get("lyrics")
+    if not browse_id:
+        return None
+    try:
+        data = yt.get_lyrics(browse_id, timestamps=True)
+    except TypeError:  # older ytmusicapi without timed lyrics
+        data = yt.get_lyrics(browse_id)
+    if not data or not data.get("lyrics"):
+        return None
+    lines = data["lyrics"]
+    if data.get("hasTimestamps") and isinstance(lines, list):
+        def stamp(ms):
+            return f"[{int(ms // 60000):02d}:{(ms % 60000) / 1000:05.2f}]"
+        lrc = "\n".join(f"{stamp(getattr(l, 'start_time', 0) or 0)}{getattr(l, 'text', '')}" for l in lines)
+        plain = "\n".join(getattr(l, "text", "") for l in lines)
+        return {"synced": True, "lyrics": lrc, "plain": plain}
+    text = lines if isinstance(lines, str) else "\n".join(getattr(l, "text", str(l)) for l in lines)
+    return {"synced": False, "lyrics": "", "plain": text}
+
+
 @app.get("/api/lyrics")
-async def get_lyrics(title: str, artist: str = ""):
+async def get_lyrics(title: str, artist: str = "", track_id: str = ""):
     try:
         from pathlib import Path
         import sqlite3
@@ -1243,6 +1388,14 @@ async def get_lyrics(title: str, artist: str = ""):
     except Exception:
         pass
 
+    if result is None or not (result["lyrics"] or result["plain"]):
+        # lrclib had nothing: try YouTube Music's own lyrics (often has Indian songs lrclib lacks)
+        try:
+            yt = await asyncio.to_thread(_youtube_music_lyrics, title, artist, track_id)
+        except Exception:
+            yt = None
+        if yt:
+            result = yt
     if result is None:
         return {"synced": False, "lyrics": "", "plain": ""}
     with sqlite3.connect(DB_PATH) as conn:
@@ -1426,7 +1579,8 @@ def list_playlists():
         pls = [dict(r) for r in conn.execute("SELECT * FROM playlists ORDER BY created_at DESC").fetchall()]
         for pl in pls:
             tracks = [dict(t) for t in conn.execute(
-                "SELECT track_id as id, source, title, artist, thumbnail FROM playlist_tracks WHERE playlist_id = ? ORDER BY added_at DESC",
+                "SELECT track_id as id, source, title, artist, thumbnail FROM playlist_tracks WHERE playlist_id = ? "
+                "ORDER BY position, added_at",
                 (pl["id"],),
             ).fetchall()]
             pl["tracks"] = tracks
@@ -1453,15 +1607,87 @@ def delete_playlist(pid: int):
     return {"status": "deleted"}
 
 
+def _add_tracks(conn, pid: int, tracks: list) -> int:
+    """Append songs to the end of a playlist, skipping ones already in it."""
+    have = {r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?", (pid,))}
+    pos = (conn.execute("SELECT MAX(position) FROM playlist_tracks WHERE playlist_id = ?", (pid,)).fetchone()[0] or 0) + 1
+    added = 0
+    for t in tracks:
+        if not t.get("id") or t["id"] in have:
+            continue
+        conn.execute(
+            """INSERT INTO playlist_tracks (playlist_id, track_id, source, title, artist, thumbnail, position)
+               VALUES (?, ?, ?, ?, ?, ?, ?)""",
+            (pid, t["id"], t.get("source", "ytm"), t.get("title", "Unknown"), t.get("artist", ""), t.get("thumbnail", ""), pos),
+        )
+        have.add(t["id"]); pos += 1; added += 1
+    return added
+
+
 @app.post("/api/playlists/{pid}/tracks")
 def add_to_playlist(pid: int, track: dict):
     with sqlite3.connect(DB_PATH) as conn:
-        conn.execute(
-            """INSERT OR REPLACE INTO playlist_tracks (playlist_id, track_id, source, title, artist, thumbnail)
-               VALUES (?, ?, ?, ?, ?, ?)""",
-            (pid, track["id"], track.get("source", "ytm"), track["title"], track["artist"], track.get("thumbnail", "")),
-        )
-    return {"status": "added"}
+        added = _add_tracks(conn, pid, [track])
+    return {"status": "added" if added else "already_in_playlist"}
+
+
+@app.post("/api/playlists/{pid}/rename")
+def rename_playlist(pid: int, payload: dict):
+    name = (payload.get("name") or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="Playlist name required")
+    with sqlite3.connect(DB_PATH) as conn:
+        if not conn.execute("UPDATE playlists SET name = ? WHERE id = ?", (name[:80], pid)).rowcount:
+            raise HTTPException(status_code=404, detail="Playlist not found")
+    return {"id": pid, "name": name[:80]}
+
+
+@app.post("/api/playlists/{pid}/order")
+def reorder_playlist(pid: int, payload: dict):
+    order = [str(t) for t in (payload.get("track_ids") or [])]
+    with sqlite3.connect(DB_PATH) as conn:
+        current = {r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks WHERE playlist_id = ?", (pid,))}
+        if set(order) != current:
+            raise HTTPException(status_code=400, detail="The new order must contain exactly the playlist's songs")
+        for pos, tid in enumerate(order):
+            conn.execute("UPDATE playlist_tracks SET position = ? WHERE playlist_id = ? AND track_id = ?", (pos, pid, tid))
+    return {"status": "reordered"}
+
+
+def _playlist_id_from_link(link: str) -> Optional[str]:
+    from urllib.parse import urlparse, parse_qs
+    link = link.strip()
+    if re.fullmatch(r"(PL|OLAK5uy_|RD|VL|LM|FL|UU)[\w-]{2,}", link):
+        return link[2:] if link.startswith("VL") else link
+    try:
+        u = urlparse(link)
+    except ValueError:
+        return None
+    host = (u.hostname or "").lower()
+    if not (host == "youtu.be" or host.endswith("youtube.com")):
+        return None
+    pid = (parse_qs(u.query).get("list") or [None])[0]
+    return pid if pid and re.fullmatch(r"[\w-]{2,}", pid) else None
+
+
+@app.post("/api/playlists/import")
+async def import_playlist(payload: dict):
+    """Copy a YouTube or YouTube Music playlist into Velvet from its link."""
+    pid = _playlist_id_from_link(payload.get("url") or "")
+    if not pid:
+        raise HTTPException(status_code=400, detail="That doesn't look like a YouTube or YouTube Music playlist link")
+    try:
+        data = await asyncio.to_thread(lambda: _yt().get_playlist(pid, limit=500))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Couldn't read that playlist. Is it public? ({e})")
+    tracks = [t for t in (_track_from_ytm(i) for i in (data or {}).get("tracks", [])) if t]
+    if not tracks:
+        raise HTTPException(status_code=400, detail="That playlist has no songs Velvet can play")
+    name = (data.get("title") or "Imported playlist").strip()[:80]
+    with sqlite3.connect(DB_PATH) as conn:
+        new_id = conn.execute("INSERT INTO playlists (name) VALUES (?)", (name,)).lastrowid
+        added = _add_tracks(conn, new_id, tracks)
+    return {"id": new_id, "name": name, "added": added}
 
 
 @app.delete("/api/playlists/{pid}/tracks/{track_id}")

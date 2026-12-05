@@ -507,3 +507,114 @@ def test_a_single_play_does_not_steer_for_you(client):
         _log_play(conn, "ytm_top", "Top Song", "Karan Aujla", times=3)
         _log_play(conn, "ytm_once", "Played once", "Someone")
     assert client.get("/api/for-you").json()["seeds"] == ["ytm_top"]
+
+
+# ---------- playlists: order, rename, import ----------
+
+def _new_playlist(client, name="Mix"):
+    return client.post("/api/playlists", json={"name": name}).json()["id"]
+
+
+def _pl(client, pid):
+    return next(p for p in client.get("/api/playlists").json()["playlists"] if p["id"] == pid)
+
+
+def test_playlist_keeps_the_order_songs_were_added_and_can_be_reordered(client):
+    pid = _new_playlist(client)
+    for i in range(3):
+        client.post(f"/api/playlists/{pid}/tracks", json={"id": f"ytm_{i}", "title": f"S{i}", "artist": "A"})
+    assert [t["id"] for t in _pl(client, pid)["tracks"]] == ["ytm_0", "ytm_1", "ytm_2"]
+    assert client.post(f"/api/playlists/{pid}/order", json={"track_ids": ["ytm_2", "ytm_0", "ytm_1"]}).status_code == 200
+    assert [t["id"] for t in _pl(client, pid)["tracks"]] == ["ytm_2", "ytm_0", "ytm_1"]
+    assert client.post(f"/api/playlists/{pid}/order", json={"track_ids": ["ytm_2"]}).status_code == 400
+
+
+def test_adding_a_song_twice_keeps_one_copy(client):
+    pid = _new_playlist(client)
+    t = {"id": "ytm_x", "title": "X", "artist": "A"}
+    client.post(f"/api/playlists/{pid}/tracks", json=t)
+    assert client.post(f"/api/playlists/{pid}/tracks", json=t).json()["status"] == "already_in_playlist"
+    assert _pl(client, pid)["count"] == 1
+
+
+def test_rename_playlist(client):
+    pid = _new_playlist(client, "Old")
+    assert client.post(f"/api/playlists/{pid}/rename", json={"name": "  New name "}).json()["name"] == "New name"
+    assert _pl(client, pid)["name"] == "New name"
+    assert client.post(f"/api/playlists/{pid}/rename", json={"name": " "}).status_code == 400
+    assert client.post("/api/playlists/9999/rename", json={"name": "x"}).status_code == 404
+
+
+def test_import_playlist_from_a_youtube_music_link(client):
+    res = client.post("/api/playlists/import", json={"url": "https://music.youtube.com/playlist?list=PLabc123"}).json()
+    assert res["name"] == "Road trip" and res["added"] == 4, "unavailable songs are skipped"
+    assert [t["title"] for t in _pl(client, res["id"])["tracks"]] == ["Trip 0", "Trip 1", "Trip 2", "Trip 3"]
+
+
+def test_import_rejects_bad_links_and_private_playlists(client):
+    assert client.post("/api/playlists/import", json={"url": "https://evil.example/?list=PL1"}).status_code == 400
+    assert client.post("/api/playlists/import", json={"url": "not a link"}).status_code == 400
+    assert client.post("/api/playlists/import", json={"url": "https://youtube.com/playlist?list=PLprivate"}).status_code == 502
+
+
+def test_playlist_link_parsing():
+    f = main._playlist_id_from_link
+    assert f("https://www.youtube.com/watch?v=abc&list=PLxyz_1-2") == "PLxyz_1-2"
+    assert f("https://youtu.be/abc?list=OLAK5uy_123") == "OLAK5uy_123"
+    assert f("VLPLabcdef") == "PLabcdef"
+    assert f("https://youtube.com.evil.example/playlist?list=PL1") is None
+
+
+def test_existing_playlists_keep_their_old_order_after_upgrade(tmp_path, monkeypatch):
+    import sqlite3
+    db = tmp_path / "old.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE playlist_tracks (playlist_id INTEGER, track_id TEXT, source TEXT, title TEXT, artist TEXT, "
+                     "thumbnail TEXT, added_at TIMESTAMP, PRIMARY KEY (playlist_id, track_id))")
+        conn.execute("INSERT INTO playlist_tracks VALUES (1, 'old', 'ytm', 'Old', 'A', '', '2025-01-01')")
+        conn.execute("INSERT INTO playlist_tracks VALUES (1, 'new', 'ytm', 'New', 'A', '', '2025-06-01')")
+    monkeypatch.setattr(main, "DB_PATH", db)
+    main.migrate_playlist_positions()
+    with sqlite3.connect(db) as conn:
+        assert [r[0] for r in conn.execute("SELECT track_id FROM playlist_tracks ORDER BY position")] == ["new", "old"]
+
+
+# ---------- artists, albums, lyrics fallback ----------
+
+def test_search_artists_and_albums(client):
+    a = client.get("/api/search/artists?q=diljit").json()["results"]
+    assert a == [{"id": "UCartist1", "name": "Diljit", "thumbnail": "https://lh3.test/a=w544-h544"}]
+    al = client.get("/api/search/albums?q=ghost").json()["results"][0]
+    assert al["id"] == "MPREalbum1" and al["artist"] == "Artist A" and al["year"] == "2024"
+
+
+def test_artist_page_has_songs_and_albums(client):
+    page = client.get("/api/artist/UCartist1").json()
+    assert page["name"] == "Artist One" and page["songs"][0]["id"] == "ytm_as1"
+    assert [x["title"] for x in page["albums"]] == ["First Album", "Single"]
+
+
+def test_album_tracks_use_the_album_cover(client):
+    page = client.get("/api/album/MPREa").json()
+    assert len(page["tracks"]) == 3
+    assert all(t["thumbnail"] == "https://lh3.test/cover=w544-h544" for t in page["tracks"])
+    assert page["tracks"][0]["album"] == "First Album"
+
+
+def test_artist_by_name_uses_the_first_artist(client):
+    client.get("/api/artist-by-name", params={"name": "Karan Aujla, Ikky & Friend"})
+    assert FakeYTMusic.calls[-1] == "Karan Aujla"
+
+
+def test_lyrics_fall_back_to_youtube_music_with_timestamps(client, net):
+    data = client.get("/api/lyrics", params={"title": "Nothing", "artist": "X", "track_id": "ytm_abc"}).json()
+    assert net.count("lrclib.net") == 1, "lrclib is still asked first"
+    assert data["synced"] is True
+    assert data["lyrics"].splitlines() == ["[00:01.00]Pehli line", "[01:05.50]Doosri line"]
+    assert "radio:abc" in FakeYTMusic.calls, "a YouTube song id is used directly, without searching"
+
+
+def test_lyrics_from_lrclib_are_preferred(client, net):
+    data = client.get("/api/lyrics", params={"title": "Has Lyrics", "artist": "X"}).json()
+    assert data["lyrics"] == "[00:01.00]hello"
+    assert not any(c.startswith("lyrics:") for c in FakeYTMusic.calls)

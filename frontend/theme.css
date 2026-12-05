@@ -348,3 +348,67 @@ body.is-buffering .play-btn::after, body.is-buffering .fs-play::after { border-t
 .switch-title { font-weight: 650; font-size: 0.9rem; }
 .switch-help { font-size: 0.78rem; color: var(--ivory-2); line-height: 1.45; }
 .mix-card.is-empty { cursor: default; }
+
+/* ---------- Playlists ---------- */
+.pl-actions { display: flex; gap: 8px; }
+.pl-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 16px; }
+.pl-card {
+  display: flex; flex-direction: column; gap: 3px; padding: 0; text-align: left; cursor: pointer;
+  background: none; border: none; color: var(--ivory); font: inherit;
+}
+.pl-cover {
+  aspect-ratio: 1; border-radius: 6px; overflow: hidden; margin-bottom: 6px;
+  background: linear-gradient(140deg, #4a1428, #1e0b14); box-shadow: 0 10px 24px rgba(8, 2, 5, 0.45);
+}
+.pl-cover img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.pl-cover-4 { display: grid; grid-template-columns: 1fr 1fr; }
+.pl-cover-empty::after {
+  content: "♪"; display: grid; place-items: center; height: 100%; font-size: 2.2rem; color: rgba(242, 230, 216, 0.25);
+}
+.pl-card:hover .pl-cover { transform: translateY(-2px); transition: transform 0.15s; }
+.pl-card.is-open .pl-cover { box-shadow: 0 0 0 2px var(--brass), 0 10px 24px rgba(8, 2, 5, 0.45); }
+.pl-name { font-weight: 650; font-size: 0.88rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-count { font-size: 0.74rem; color: var(--ivory-2); }
+
+/* ---------- Search kinds ---------- */
+.search-kinds { display: flex; gap: 6px; margin: -2px 0 12px; }
+.browse-row {
+  display: flex; align-items: center; gap: 12px; width: 100%; padding: 8px 12px; border-radius: 12px;
+  background: rgba(255, 228, 236, 0.035); border: 1px solid transparent; color: var(--ivory);
+  font: inherit; text-align: left; cursor: pointer;
+}
+.browse-row:hover { background: rgba(255, 228, 236, 0.08); border-color: var(--border); }
+.browse-row img { width: 46px; height: 46px; object-fit: cover; border-radius: 6px; flex-shrink: 0; }
+.browse-artists img { border-radius: 50%; }
+.browse-meta { display: flex; flex-direction: column; min-width: 0; }
+.browse-name { font-weight: 650; font-size: 0.9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.browse-sub { font-size: 0.76rem; color: var(--ivory-2); }
+
+/* ---------- Artist / album page ---------- */
+.col-head { display: flex; align-items: flex-end; gap: 22px; margin: 4px 0 22px; }
+.col-art {
+  width: 168px; height: 168px; object-fit: cover; border-radius: 8px; flex-shrink: 0;
+  box-shadow: 0 20px 44px rgba(6, 1, 4, 0.6);
+}
+.col-art.is-round { border-radius: 50%; }
+.col-meta { min-width: 0; }
+.col-kind { font-size: 0.78rem; font-weight: 600; color: var(--rose); }
+.col-title {
+  font-size: clamp(1.8rem, 4vw, 3rem); font-weight: 800; font-stretch: 80%; letter-spacing: -0.035em;
+  line-height: 1; margin: 4px 0 8px; font-variation-settings: "opsz" 96;
+}
+.col-sub { color: var(--ivory-2); font-size: 0.86rem; max-width: 60ch; }
+.col-actions { display: flex; gap: 8px; margin-top: 14px; }
+.col-albums-title { margin: 26px 0 12px; }
+.col-albums { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 16px; }
+.col-album { display: flex; flex-direction: column; gap: 2px; background: none; border: none; padding: 0; color: var(--ivory); font: inherit; text-align: left; cursor: pointer; }
+.col-album img { width: 100%; aspect-ratio: 1; object-fit: cover; border-radius: 5px; margin-bottom: 6px; box-shadow: 0 10px 24px rgba(8, 2, 5, 0.45); }
+.col-album:hover img { transform: translateY(-2px); transition: transform 0.15s; }
+.col-album-title { font-weight: 650; font-size: 0.84rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.col-album-year { font-size: 0.74rem; color: var(--ivory-2); }
+#playerArtist.is-link { cursor: pointer; }
+#playerArtist.is-link:hover { color: var(--ivory); text-decoration: underline; text-underline-offset: 3px; }
+@media (max-width: 560px) {
+  .col-head { flex-direction: column; align-items: flex-start; }
+  .col-art { width: 128px; height: 128px; }
+}

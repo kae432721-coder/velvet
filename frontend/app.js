@@ -594,7 +594,7 @@ async function loadLyrics(track) {
   const reqId = ++lyricsRequestId;
   renderStageLyrics();
   try {
-    const res = await fetch(`/api/lyrics?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist)}`);
+    const res = await fetch(`/api/lyrics?title=${encodeURIComponent(track.title)}&artist=${encodeURIComponent(track.artist)}&track_id=${encodeURIComponent(track.id || "")}`);
     const data = await res.json();
     if (reqId !== lyricsRequestId) return; // user already skipped to another track
     state.lyricsStatus = "done";
@@ -1038,7 +1038,7 @@ document.querySelectorAll("#libSubTabs .pill").forEach(btn => {
     const tab = btn.dataset.libtab;
     document.querySelectorAll("#libSubTabs .pill").forEach(b => b.classList.toggle("active", b === btn));
     document.querySelectorAll(".lib-pane").forEach(pane => pane.classList.toggle("hidden", pane.id !== `lib-${tab}`));
-    document.getElementById("newPlaylistBtn").classList.toggle("hidden", tab !== "playlists");
+    document.getElementById("playlistActions").classList.toggle("hidden", tab !== "playlists");
     if (tab === "playlists") loadPlaylists();
     if (tab === "stats") loadStats();
   });

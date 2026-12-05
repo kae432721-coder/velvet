@@ -32,6 +32,11 @@ class FakeYTMusic:
 
     def search(self, q, filter=None, limit=10):
         FakeYTMusic.calls.append(q)
+        if filter == "artists":
+            return [{"browseId": "UCartist1", "artist": q.title(), "thumbnails": [{"url": "https://lh3.test/a=w60-h60"}]}]
+        if filter == "albums":
+            return [{"browseId": "MPREalbum1", "title": f"{q} album", "artists": [{"name": "Artist A"}], "year": "2024",
+                     "thumbnails": [{"url": "https://lh3.test/al=w60-h60"}]}]
         return [
             {
                 "videoId": f"vid{i}",
@@ -46,12 +51,51 @@ class FakeYTMusic:
 
     def get_watch_playlist(self, videoId=None, limit=25, radio=False, **kw):
         FakeYTMusic.calls.append(f"radio:{videoId}")
-        return {"tracks": [
+        return {"lyrics": f"MPLY{videoId}", "tracks": [
             {"videoId": vid, "title": f"Like {videoId} #{i}", "artists": [{"name": f"Artist {i}"}],
              "thumbnail": [{"url": "https://lh3.test/r=w60-h60"}], "length": "3:20"}
             for i, vid in enumerate([videoId] + [f"{videoId}r{i}" for i in range(1, 12)])
         ]}
 
+
+class _Line:
+    def __init__(self, text, start):
+        self.text, self.start_time, self.end_time, self.id = text, start, start + 900, 0
+
+
+def _fake_get_playlist(self, playlistId, limit=100):
+    FakeYTMusic.calls.append(f"playlist:{playlistId}")
+    if playlistId == "PLprivate":
+        raise Exception("playlist is private")
+    return {"title": "Road trip", "tracks": [
+        {"videoId": f"pl{i}", "title": f"Trip {i}", "artists": [{"name": "Band"}], "thumbnails": [{"url": "https://lh3.test/p=w60-h60"}]}
+        for i in range(4)] + [{"videoId": None, "title": "Unavailable"}]}
+
+
+def _fake_get_artist(self, channelId):
+    return {"name": "Artist One", "description": "Singer from Punjab. Plays guitar.", "thumbnails": [{"url": "https://lh3.test/ar=w60-h60"}],
+            "songs": {"results": [{"videoId": "as1", "title": "Hit", "artists": [{"name": "Artist One"}], "thumbnails": [{"url": "https://lh3.test/s=w60-h60"}]}]},
+            "albums": {"results": [{"browseId": "MPREa", "title": "First Album", "year": "2022", "thumbnails": [{"url": "https://lh3.test/x=w60-h60"}]}]},
+            "singles": {"results": [{"browseId": "MPREs", "title": "Single", "year": "2024", "thumbnails": []}]}}
+
+
+def _fake_get_album(self, browseId):
+    return {"title": "First Album", "artists": [{"name": "Artist One"}], "year": "2022",
+            "thumbnails": [{"url": "https://lh3.test/cover=w60-h60"}],
+            "tracks": [{"videoId": f"t{i}", "title": f"Track {i}", "artists": [{"name": "Artist One"}], "thumbnails": None} for i in range(3)]}
+
+
+def _fake_get_lyrics(self, browseId, timestamps=False):
+    FakeYTMusic.calls.append(f"lyrics:{browseId}")
+    if timestamps:
+        return {"lyrics": [_Line("Pehli line", 1000), _Line("Doosri line", 65500)], "hasTimestamps": True}
+    return {"lyrics": "Pehli line\nDoosri line", "hasTimestamps": False}
+
+
+FakeYTMusic.get_playlist = _fake_get_playlist
+FakeYTMusic.get_artist = _fake_get_artist
+FakeYTMusic.get_album = _fake_get_album
+FakeYTMusic.get_lyrics = _fake_get_lyrics
 
 import ytmusicapi  # noqa: E402
 
@@ -136,6 +180,7 @@ def client(net, resolver, monkeypatch):
     main._radio_cache.clear()
     main._for_you_cache.clear()
     main._auto_dl_queue.clear()
+    main._browse_cache.clear()
     monkeypatch.setattr(main, "_preferred_attempt", None)
     monkeypatch.setattr(main, "_bot_block_until", 0.0)
     monkeypatch.setattr(main, "_background_lookups", 0)

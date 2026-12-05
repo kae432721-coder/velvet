@@ -134,11 +134,14 @@
         <section id="view-library" class="view">
           <div class="page-header-row">
             <div class="lang-pills" id="libSubTabs">
-              <button class="pill active" data-libtab="liked">Liked Songs</button>
+              <button class="pill active" data-libtab="liked">Liked songs</button>
               <button class="pill" data-libtab="playlists">Playlists</button>
-              <button class="pill" data-libtab="stats">Listening Stats</button>
+              <button class="pill" data-libtab="stats">Listening stats</button>
             </div>
-            <button id="newPlaylistBtn" class="sec-pill hidden">+ New Playlist</button>
+            <div id="playlistActions" class="pl-actions hidden">
+              <button id="importPlaylistBtn" class="sec-pill">Import from YouTube</button>
+              <button id="newPlaylistBtn" class="sec-pill">New playlist</button>
+            </div>
           </div>
           <div id="lib-liked" class="lib-pane"><div id="libraryList" class="track-list"></div></div>
           <div id="lib-playlists" class="lib-pane hidden">
@@ -147,7 +150,8 @@
               <div class="page-header-row">
                 <h3 id="activePlaylistTitle" class="page-title"></h3>
                 <div style="display:flex;gap:10px;">
-                  <button id="playPlaylistBtn" class="pill active">Play All</button>
+                  <button id="playPlaylistBtn" class="pill active">Play all</button>
+                  <button id="renamePlaylistBtn" class="pill">Rename</button>
                   <button id="deletePlaylistBtn" class="pill" style="color:#f87171;border-color:#f87171;">Delete</button>
                 </div>
               </div>
@@ -199,6 +203,25 @@
             <button id="scanLocalBtn" class="pill active" style="white-space:nowrap;">Scan folder</button>
           </div>
           <div id="downloadsList" class="track-list"></div>
+        </section>
+
+        <!-- ARTIST / ALBUM -->
+        <section id="view-collection" class="view">
+          <div class="col-head">
+            <img id="colArt" class="col-art" alt="" />
+            <div class="col-meta">
+              <p id="colKind" class="col-kind"></p>
+              <h2 id="colTitle" class="col-title"></h2>
+              <p id="colSub" class="col-sub"></p>
+              <div class="col-actions">
+                <button id="colPlay" class="v-btn v-btn-primary">Play</button>
+                <button id="colRadio" class="v-btn v-btn-ghost">Start radio</button>
+              </div>
+            </div>
+          </div>
+          <div id="colTracks" class="track-list"></div>
+          <h3 id="colAlbumsTitle" class="page-title col-albums-title hidden">Albums and singles</h3>
+          <div id="colAlbums" class="col-albums"></div>
         </section>
 
         <!-- SETTINGS -->
@@ -396,6 +419,11 @@
         <input type="text" id="cmdInput" placeholder="Jump to any song..." />
         <span class="kbd">ESC</span>
       </div>
+      <div class="search-kinds" id="searchKinds" role="tablist" aria-label="What to search for">
+        <button class="pill active" data-kind="songs" role="tab" aria-selected="true">Songs</button>
+        <button class="pill" data-kind="artists" role="tab" aria-selected="false">Artists</button>
+        <button class="pill" data-kind="albums" role="tab" aria-selected="false">Albums</button>
+      </div>
       <div id="cmdResults" class="track-list"></div>
     </div>
   </div>
@@ -418,5 +446,6 @@
   <audio id="audioEl" crossorigin="anonymous"></audio>
   <script src="app.js"></script>
   <script src="ux.js"></script>
+  <script src="browse.js"></script>
 </body>
 </html>
